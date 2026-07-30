@@ -87,14 +87,22 @@ body {
 }
 
 /* ========================================
-   Markdown content — remove trailing margin
+   Markdown content — open prose reading
    ======================================== */
 .markdown-content p:last-child {
   margin-bottom: 0;
 }
 
 .markdown-content > *:first-child {
-  margin-top: 0;
+  margin-top: 0 !important;
+}
+
+.markdown-content li > p {
+  margin-bottom: 0;
+}
+
+.markdown-content pre code {
+  font-variant-ligatures: none;
 }
 
 /* ========================================

@@ -55,6 +55,8 @@ class CoachMessageOut(BaseModel):
     user_prompt: str | None
     coach_response: str
     created_at: str
+    refined_prompt: str | None = None
+    rating: int | None = None
 
 
 # --- Conversations ---
@@ -80,6 +82,7 @@ class ConversationOut(BaseModel):
 class ConversationUpdate(BaseModel):
     title: str | None = Field(default=None, max_length=200)
     space_id: str | None = None
+    mode: ConversationMode | None = None
 
 
 # --- Spaces ---

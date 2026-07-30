@@ -1,22 +1,31 @@
 """Commentator coaching endpoints — regular mode and 0-to-1 workshop."""
 import json
 import logging
-from fastapi import APIRouter, HTTPException
+import re
+
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
-from app.models.schemas import CoachRequest, WorkshopSendRequest, CoachMessageOut, RatingCreate, RatingOut
-from app.services.llm import stream_chat, chat
-from app.prompts.coach import build_coach_prompt, build_workshop_prompt
+
 from app.config import settings
-from app.routers.chat import _generate_title
-from app.repositories.conversation import (
-    conversation_repo,
-    message_repo,
-    coach_message_repo,
-    rating_repo,
-    file_repo,
-)
-from app.middleware.rate_limit import rate_limiter
+from app.middleware.auth import enforce_rate_limit, get_current_user_id
 from app.middleware.sanitize import sanitize_llm_output
+from app.models.schemas import (
+    CoachMessageOut,
+    CoachRequest,
+    RatingCreate,
+    RatingOut,
+    WorkshopSendRequest,
+)
+from app.prompts.coach import build_coach_prompt, build_workshop_prompt
+from app.repositories.conversation import (
+    coach_message_repo,
+    conversation_repo,
+    file_repo,
+    message_repo,
+    rating_repo,
+)
+from app.routers.chat import _generate_title
+from app.services.llm import stream_chat
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/coach", tags=["coach"])
@@ -28,41 +37,29 @@ def _extract_refined_prompt(text: str) -> str | None:
     Tries multiple patterns in order of specificity because the model doesn't
     always use exact ---PROMPT---/---END--- delimiters despite being instructed to.
     """
-    import re
-    # Primary: exact delimiters (strict)
-    match = re.search(r'---PROMPT---\s*([\s\S]*?)\s*---END---', text)
+    match = re.search(r"---PROMPT---\s*([\s\S]*?)\s*---END---", text)
     if match:
         return match.group(1).strip()
-    # Variant: allows spaces around keywords and case differences
-    # e.g. "--- PROMPT ---" / "--- End ---"
     match = re.search(
-        r'---\s*PROMPT\s*---\s*([\s\S]*?)\s*---\s*END\s*---',
+        r"---\s*PROMPT\s*---\s*([\s\S]*?)\s*---\s*END\s*---",
         text,
         re.IGNORECASE,
     )
     if match:
         return match.group(1).strip()
-    # Fallback: "Refined Prompt:" / "REFINED PROMPT:" header — capture until
-    # double newline, [WORKSHOP_READY] marker, or end of string
     match = re.search(
-        r'\*{0,2}[Rr]efined\s+[Pp]rompt\*{0,2}[:\s]*\n([\s\S]+?)(?:\n\n|\[WORKSHOP_READY\]|$)',
-        text
+        r"\*{0,2}[Rr]efined\s+[Pp]rompt\*{0,2}[:\s]*\n([\s\S]+?)(?:\n\n|\[WORKSHOP_READY\]|$)",
+        text,
     )
     if match:
         return match.group(1).strip()
     return None
 
+
 def _build_rated_examples(
     ratings: list[dict], coach_messages: list[dict]
 ) -> list[dict]:
-    """Join ratings with their coach messages to produce rated example dicts.
-
-    Returns a list of {"observation": str, "rating": int} dicts, capped at
-    3 liked (+1) and 2 disliked (-1) to keep prompt overhead small.
-    Observations are truncated to 300 chars — enough for the model to pattern-match
-    without bloating the context.
-    """
-    # Index coach messages by ID for O(1) lookup
+    """Join ratings with their coach messages to produce rated example dicts."""
     msg_by_id = {cm["id"]: cm for cm in coach_messages}
 
     liked, disliked = [], []
@@ -82,44 +79,29 @@ def _build_rated_examples(
     return liked[-3:] + disliked[-2:]
 
 
-DEMO_USER_ID = "demo-user"
-
-
 @router.post("/respond")
-async def coach_respond(req: CoachRequest):
+async def coach_respond(
+    req: CoachRequest,
+    user_id: str = Depends(get_current_user_id),
+    _: None = Depends(enforce_rate_limit),
+):
     """Get coaching feedback from The Commentator (streaming)."""
-    rate_limiter.check(DEMO_USER_ID)
-
-    convo = await conversation_repo.get(req.conversation_id, DEMO_USER_ID)
+    convo = await conversation_repo.get(req.conversation_id, user_id)
     if not convo:
         raise HTTPException(status_code=404, detail="Conversation not found")
 
-    # Build full context for the commentator's "mind":
-    # 1. Main conversation (user ↔ main LLM) — commentator observes but main LLM never sees this
-    # 2. Workshop history (0→1 refinement session, if any)
-    # 3. Commentator's own prior outputs (auto-observations + manual exchanges)
-    #    — gives it continuity and prevents repetition across the conversation
     messages = await message_repo.list_for_conversation(req.conversation_id)
     conv_messages = [{"role": m["role"], "content": m["content"]} for m in messages]
 
     all_coach = await coach_message_repo.list_for_conversation(req.conversation_id)
     workshop_messages = [c for c in all_coach if c["coach_type"] == "workshop"]
 
-    # Separate commentator's own history (auto + manual) from workshop.
-    # Cost control: for auto-triggered calls (high frequency), cap to last 4 entries
-    # so the context doesn't balloon over long conversations. Manual engagement (user-
-    # initiated) gets more history since they're actively conversing with the commentator.
     is_auto = req.coach_type.value == "auto"
     prior_coach = [c for c in all_coach if c["coach_type"] in ("auto", "manual")]
     commentator_messages = prior_coach[-4:] if is_auto else prior_coach[-10:]
 
     files = await file_repo.list_for_conversation(req.conversation_id)
 
-    # Session learning loop: fetch ratings for this conversation and join with
-    # their coach messages so the prompt can show the model what this user has
-    # liked/disliked in the current session.
-    # TODO (post-auth): scope to user_id and query across all conversations so
-    # the learning persists across sessions, not just the current one.
     ratings = await rating_repo.list_for_conversation(req.conversation_id)
     rated_examples = _build_rated_examples(ratings, all_coach) if ratings else []
 
@@ -131,11 +113,10 @@ async def coach_respond(req: CoachRequest):
         rated_examples=rated_examples,
     )
 
-    # For auto-triggered coaching, send a generic trigger so the LLM analyzes the
-    # conversation context in the system prompt rather than responding to the prompt directly.
-    # For manual coaching (user types in panel), send their actual message.
     trigger = (
-        "Analyze the latest exchange in the conversation and provide your observation and refined prompt."
+        "Write a brief OBSERVATION on the user's latest prompt quality. "
+        "Only add [OFFER_REFINED_PROMPT] plus a refined prompt if the ask is severely "
+        "underspecified for its scope. Finish every sentence. Keep it short."
         if is_auto
         else req.message
     )
@@ -144,14 +125,22 @@ async def coach_respond(req: CoachRequest):
     async def event_stream():
         full_response = ""
         try:
-            # Model comes from settings.coach_model (default deepseek-chat).
-            # stream_chat strips reasoning_content when present so thinking tokens never reach the client.
-            async for chunk in stream_chat(coach_messages, system_prompt, model=settings.coach_model):
+            async for chunk in stream_chat(
+                coach_messages,
+                system_prompt,
+                model=settings.coach_model,
+                max_tokens=settings.coach_max_tokens,
+            ):
                 full_response += chunk
                 yield f"data: {json.dumps({'type': 'chunk', 'content': chunk})}\n\n"
 
             sanitized = sanitize_llm_output(full_response)
             refined_prompt_text = _extract_refined_prompt(full_response)
+            # Freestyle: only surface a "Use in chat" card when the model
+            # explicitly offers one. Prevents always-on prompt rewrites and
+            # invented-detail cards after every reply.
+            if "[OFFER_REFINED_PROMPT]" not in full_response:
+                refined_prompt_text = None
             saved = await coach_message_repo.create(
                 conversation_id=req.conversation_id,
                 coach_type=req.coach_type.value,
@@ -162,7 +151,24 @@ async def coach_respond(req: CoachRequest):
 
         except Exception as e:
             logger.error(f"Coach stream error: {e}")
-            yield f"data: {json.dumps({'type': 'error', 'message': 'Coaching unavailable right now.'})}\n\n"
+            # Persist partial output so a timeout doesn't erase a half-written observation
+            if full_response.strip():
+                try:
+                    sanitized = sanitize_llm_output(full_response)
+                    refined_prompt_text = _extract_refined_prompt(full_response)
+                    if "[OFFER_REFINED_PROMPT]" not in full_response:
+                        refined_prompt_text = None
+                    saved = await coach_message_repo.create(
+                        conversation_id=req.conversation_id,
+                        coach_type=req.coach_type.value,
+                        coach_response=sanitized,
+                        user_prompt=req.message,
+                    )
+                    yield f"data: {json.dumps({'type': 'done', 'coach_message_id': saved['id'], 'refined_prompt': refined_prompt_text, 'partial': True})}\n\n"
+                    return
+                except Exception as save_err:
+                    logger.error(f"Failed to save partial coach response: {save_err}")
+            yield f"data: {json.dumps({'type': 'error', 'message': 'Coaching interrupted — try again.'})}\n\n"
 
     return StreamingResponse(
         event_stream(),
@@ -176,19 +182,19 @@ async def coach_respond(req: CoachRequest):
 
 
 @router.post("/workshop")
-async def workshop_respond(req: CoachRequest):
+async def workshop_respond(
+    req: CoachRequest,
+    user_id: str = Depends(get_current_user_id),
+    _: None = Depends(enforce_rate_limit),
+):
     """Workshop mode (0-to-1): The Commentator helps refine a prompt."""
-    rate_limiter.check(DEMO_USER_ID)
-
-    convo = await conversation_repo.get(req.conversation_id, DEMO_USER_ID)
+    convo = await conversation_repo.get(req.conversation_id, user_id)
     if not convo:
         raise HTTPException(status_code=404, detail="Conversation not found")
 
-    # Get existing workshop exchanges for this conversation
     coach_history = await coach_message_repo.list_for_conversation(req.conversation_id)
     workshop_history = [c for c in coach_history if c["coach_type"] == "workshop"]
 
-    # Build messages from workshop history
     ws_messages = []
     for wm in workshop_history:
         if wm["user_prompt"]:
@@ -203,14 +209,26 @@ async def workshop_respond(req: CoachRequest):
     async def event_stream():
         full_response = ""
         try:
-            async for chunk in stream_chat(ws_messages, system_prompt):
+            async for chunk in stream_chat(
+                ws_messages,
+                system_prompt,
+                max_tokens=settings.coach_max_tokens,
+            ):
                 full_response += chunk
                 yield f"data: {json.dumps({'type': 'chunk', 'content': chunk})}\n\n"
 
             sanitized = sanitize_llm_output(full_response)
             refined_prompt_text = _extract_refined_prompt(full_response)
-            # Consider workshop ready if [WORKSHOP_READY] marker present OR a prompt was extracted
-            is_ready = "[WORKSHOP_READY]" in full_response or refined_prompt_text is not None
+
+            # Workshop is ready only on exchange 2+ when the model marks READY
+            # and we successfully extracted a prompt. Do not treat a stray
+            # delimiter block on exchange 1 as completion.
+            prior_exchanges = len(workshop_history)
+            is_ready = (
+                prior_exchanges >= 1
+                and "[WORKSHOP_READY]" in full_response
+                and refined_prompt_text is not None
+            )
 
             saved = await coach_message_repo.create(
                 conversation_id=req.conversation_id,
@@ -219,14 +237,13 @@ async def workshop_respond(req: CoachRequest):
                 user_prompt=req.message,
             )
 
-            yield f"data: {json.dumps({'type': 'done', 'coach_message_id': saved['id'], 'workshop_ready': is_ready, 'refined_prompt': refined_prompt_text})}\n\n"
+            yield f"data: {json.dumps({'type': 'done', 'coach_message_id': saved['id'], 'workshop_ready': is_ready, 'refined_prompt': refined_prompt_text if is_ready else None})}\n\n"
 
-            # Generate title after first workshop exchange
             if len(workshop_history) == 0:
                 try:
                     title = await _generate_title(req.message, sanitized)
                     await conversation_repo.update(
-                        req.conversation_id, DEMO_USER_ID, title=title
+                        req.conversation_id, user_id, title=title
                     )
                     yield f"data: {json.dumps({'type': 'title', 'title': title})}\n\n"
                 except Exception as e:
@@ -234,7 +251,20 @@ async def workshop_respond(req: CoachRequest):
 
         except Exception as e:
             logger.error(f"Workshop stream error: {e}")
-            yield f"data: {json.dumps({'type': 'error', 'message': 'Workshop unavailable right now.'})}\n\n"
+            if full_response.strip():
+                try:
+                    sanitized = sanitize_llm_output(full_response)
+                    saved = await coach_message_repo.create(
+                        conversation_id=req.conversation_id,
+                        coach_type="workshop",
+                        coach_response=sanitized,
+                        user_prompt=req.message,
+                    )
+                    yield f"data: {json.dumps({'type': 'done', 'coach_message_id': saved['id'], 'workshop_ready': False, 'refined_prompt': None, 'partial': True})}\n\n"
+                    return
+                except Exception as save_err:
+                    logger.error(f"Failed to save partial workshop response: {save_err}")
+            yield f"data: {json.dumps({'type': 'error', 'message': 'Workshop interrupted — try again.'})}\n\n"
 
     return StreamingResponse(
         event_stream(),
@@ -248,44 +278,63 @@ async def workshop_respond(req: CoachRequest):
 
 
 @router.post("/workshop/send")
-async def workshop_send_to_chat(req: WorkshopSendRequest):
-    """Send the refined prompt from workshop to the main chat.
-
-    This triggers the main chat flow with the refined prompt.
-    """
-    rate_limiter.check(DEMO_USER_ID)
-
-    convo = await conversation_repo.get(req.conversation_id, DEMO_USER_ID)
+async def workshop_send_to_chat(
+    req: WorkshopSendRequest,
+    user_id: str = Depends(get_current_user_id),
+    _: None = Depends(enforce_rate_limit),
+):
+    """Mark workshop complete and flip conversation mode back to regular."""
+    convo = await conversation_repo.get(req.conversation_id, user_id)
     if not convo:
         raise HTTPException(status_code=404, detail="Conversation not found")
 
-    # Update conversation mode to regular (workshop phase is done)
-    await conversation_repo.update(req.conversation_id, DEMO_USER_ID, mode="regular")
+    await conversation_repo.update(req.conversation_id, user_id, mode="regular")
 
     return {"status": "ok", "refined_prompt": req.refined_prompt}
 
 
 @router.get("/{conversation_id}/messages")
-async def get_coach_messages(conversation_id: str) -> list[CoachMessageOut]:
+async def get_coach_messages(
+    conversation_id: str,
+    user_id: str = Depends(get_current_user_id),
+) -> list[CoachMessageOut]:
     """Get all coaching messages for a conversation."""
-    convo = await conversation_repo.get(conversation_id, DEMO_USER_ID)
+    convo = await conversation_repo.get(conversation_id, user_id)
     if not convo:
         raise HTTPException(status_code=404, detail="Conversation not found")
 
     messages = await coach_message_repo.list_for_conversation(conversation_id)
-    return [CoachMessageOut(**m) for m in messages]
+    ratings = await rating_repo.list_for_conversation(conversation_id)
+    rating_map = {r["coach_message_id"]: r["rating"] for r in ratings}
+
+    out: list[CoachMessageOut] = []
+    for m in messages:
+        refined = _extract_refined_prompt(m["coach_response"])
+        # Workshop rows always expose an extracted prompt; freestyle only when offered.
+        if m["coach_type"] != "workshop" and "[OFFER_REFINED_PROMPT]" not in (m["coach_response"] or ""):
+            refined = None
+        out.append(
+            CoachMessageOut(
+                **m,
+                refined_prompt=refined,
+                rating=rating_map.get(m["id"]),
+            )
+        )
+    return out
 
 
 @router.post("/rate")
-async def rate_coaching(req: RatingCreate) -> RatingOut:
-    """Rate a coaching message (thumbs up/down).
-
-    Resolves conversation_id from the coach_message record so the frontend
-    only needs to send coach_message_id — it doesn't need to track conversation
-    context separately.
-    """
+async def rate_coaching(
+    req: RatingCreate,
+    user_id: str = Depends(get_current_user_id),
+) -> RatingOut:
+    """Rate a coaching message (thumbs up/down)."""
     coach_msg = await coach_message_repo.get(req.coach_message_id)
     if not coach_msg:
+        raise HTTPException(status_code=404, detail="Coach message not found")
+
+    convo = await conversation_repo.get(coach_msg["conversation_id"], user_id)
+    if not convo:
         raise HTTPException(status_code=404, detail="Coach message not found")
 
     saved = await rating_repo.create(

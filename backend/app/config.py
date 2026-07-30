@@ -35,11 +35,15 @@ class Settings(BaseSettings):
     llm_model: str = "deepseek-chat"            # Main chat model (DeepSeek V3)
     coach_model: str = "deepseek-chat"          # Commentator model (DeepSeek V3 — fast, format-reliable)
     llm_base_url: str = "https://api.deepseek.com"  # OpenAI-compatible endpoint
-    llm_timeout: int = 30                         # Seconds before API call times out
+    # Read-idle timeout for streaming (seconds between tokens). Was 30 and could
+    # sever long Commentator/workshop streams mid-sentence on slow completions.
+    llm_timeout: int = 180
     llm_max_retries: int = 2                      # Automatic retries on transient failures
+    coach_max_tokens: int = 900                   # Cap coach/workshop completions
+    chat_max_tokens: int = 4096                   # Cap main Averroes completions
 
-    # --- Rate Limiting: Protect against abuse ---
-    rate_limit_requests: int = 30     # Max requests per window per user/IP
+    # --- Rate Limiting: Protect against abuse (keyed by client IP) ---
+    rate_limit_requests: int = 40     # Max requests per window per IP
     rate_limit_window_seconds: int = 60  # Rolling window size in seconds
 
     # --- File Upload Constraints ---

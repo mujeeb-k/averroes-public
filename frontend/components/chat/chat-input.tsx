@@ -15,8 +15,6 @@ interface ChatInputProps {
   onSubmit: (message: string) => void;
   isLoading?: boolean;
   placeholder?: string;
-  /** Pre-filled value (used when commentator returns a refined prompt) */
-  prefillValue?: string;
   /** Files currently attached to this conversation */
   attachedFiles?: FileInfo[];
   /** Called when user selects a file to attach */
@@ -34,7 +32,6 @@ export const ChatInput = forwardRef<ChatInputHandle, ChatInputProps>(function Ch
   onSubmit,
   isLoading = false,
   placeholder = "Message Averroes...",
-  prefillValue,
   attachedFiles = [],
   onFileAttach,
   onFileRemove,
@@ -42,7 +39,7 @@ export const ChatInput = forwardRef<ChatInputHandle, ChatInputProps>(function Ch
   const { theme, isPanelOpen, togglePanel, mode } = useTheme();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [isUploading, setIsUploading] = useState(false);
-  const [value, setValue] = useState(prefillValue || "");
+  const [value, setValue] = useState("");
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   /** Expose setInput so parent can inject refined prompts */

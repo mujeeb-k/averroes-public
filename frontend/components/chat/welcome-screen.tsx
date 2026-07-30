@@ -19,10 +19,10 @@ import { useTheme } from "@/lib/theme-context";
    Rotating subtitle phrases per mode
    ======================================== */
 const FREESTYLE_PHRASES = [
-  "Explore freely and brainstorm without limits",
-  "Ask anything — The Commentator watches and learns",
-  "Your ideas, amplified by observation",
-  "Think out loud — insights come as you go",
+  "Draft, plan, and ship — Averroes does the work",
+  "Ask for the email, the plan, the answer",
+  "The Commentator watches from the side",
+  "Write freely — coaching stays optional",
 ];
 
 const ZERO_TO_ONE_PHRASES = [
@@ -199,7 +199,7 @@ export function WelcomeScreen({ onSelectPrompt }: WelcomeScreenProps) {
           textAlign: "center", lineHeight: 1.6,
           maxWidth: 340,
         }}>
-          Type your idea below — The Commentator will ask you a few questions, then craft a prompt you can send to the AI.
+          Type your idea below. The Commentator asks a few questions, then builds a prompt you can send to Averroes.
         </p>
       )}
     </div>

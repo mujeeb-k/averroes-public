@@ -32,13 +32,14 @@ app = FastAPI(
     redirect_slashes=False,
 )
 
-# CORS
+# CORS — allow the session header used for anonymous per-browser identity
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[settings.frontend_url, "http://localhost:3000"],
     allow_credentials=True,
     allow_methods=["*"],
-    allow_headers=["*"],
+    allow_headers=["*", "X-Session-Id"],
+    expose_headers=["X-Session-Id"],
 )
 
 # Routers

@@ -1,15 +1,19 @@
 /**
- * Sidebar — Dark, Arc-style navigation.
+ * Sidebar — Dark navigation with search, conversation list, collapse/expand.
  * Hidden on mobile (<768px), collapsible on desktop.
- *
- * Fetches real conversation data from the API.
- * Supports new conversation creation and navigation.
  */
 "use client";
 
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { useRouter, usePathname } from "next/navigation";
-import { listConversations, deleteConversation, type Conversation } from "@/lib/api";
+import {
+  listConversations,
+  deleteConversation,
+  searchConversations,
+  getConversation,
+  type Conversation,
+  type SearchResult,
+} from "@/lib/api";
 import { useCommentator } from "@/lib/commentator-context";
 import { useTheme } from "@/lib/theme-context";
 
@@ -27,19 +31,28 @@ function relativeTime(dateStr: string): string {
   return new Date(dateStr).toLocaleDateString("en-US", { month: "short", day: "numeric" });
 }
 
+function previewText(text: string | null): string {
+  if (!text) return "No messages yet";
+  const cleaned = text.replace(/\s+/g, " ").trim();
+  return cleaned.length > 48 ? `${cleaned.slice(0, 48)}…` : cleaned;
+}
+
 export function Sidebar() {
   const [collapsed, setCollapsed] = useState(false);
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchResults, setSearchResults] = useState<SearchResult[]>([]);
+  const [searching, setSearching] = useState(false);
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const router = useRouter();
   const pathname = usePathname();
   const { clearNudges, clearActiveConversation, setConversationId } = useCommentator();
   const { setMode } = useTheme();
 
-  /* Extract current conversation ID from the URL */
   const activeConvoId = pathname.startsWith("/c/") ? pathname.slice(3) : null;
 
-  /** Fetch conversations from the API */
   const fetchConversations = useCallback(async () => {
     try {
       const convos = await listConversations();
@@ -51,51 +64,85 @@ export function Sidebar() {
     }
   }, []);
 
-  /* Fetch on mount */
   useEffect(() => {
     fetchConversations();
   }, [fetchConversations]);
 
-  /* Re-fetch when URL changes (new conversation created) */
   useEffect(() => {
     fetchConversations();
   }, [pathname, fetchConversations]);
 
-  /* Re-fetch when a conversation is updated (e.g., title generated) */
   useEffect(() => {
     const handler = () => fetchConversations();
     window.addEventListener("conversation-updated", handler);
     return () => window.removeEventListener("conversation-updated", handler);
   }, [fetchConversations]);
 
-  /** Navigate to new conversation — clear all state so it starts completely fresh.
-   *  Uses window.location.href instead of router.push because the URL may have been
-   *  changed via replaceState (when conversation was created inline), and Next.js
-   *  router doesn't know about that change, making router.push("/") a no-op. */
+  /* ⌘K / Ctrl+K opens search */
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setCollapsed(false);
+        setSearchOpen(true);
+        setTimeout(() => searchInputRef.current?.focus(), 0);
+      }
+      if (e.key === "Escape") {
+        setSearchOpen(false);
+        setSearchQuery("");
+        setSearchResults([]);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  useEffect(() => {
+    if (!searchOpen) return;
+    const q = searchQuery.trim();
+    if (q.length < 2) {
+      setSearchResults([]);
+      setSearching(false);
+      return;
+    }
+    setSearching(true);
+    const t = setTimeout(() => {
+      searchConversations(q)
+        .then(setSearchResults)
+        .catch(() => setSearchResults([]))
+        .finally(() => setSearching(false));
+    }, 220);
+    return () => clearTimeout(t);
+  }, [searchQuery, searchOpen]);
+
   const handleNewConversation = () => {
     clearNudges();
     clearActiveConversation();
     setConversationId(null);
     setMode("freestyle");
+    setSearchOpen(false);
     window.location.href = "/";
   };
 
-  /** Navigate to existing conversation — clear workshop/commentator state
-   *  so stale 0→1 workshop messages don't bleed into the new conversation */
-  const handleSelectConversation = (id: string) => {
+  const handleSelectConversation = async (id: string) => {
     clearNudges();
     clearActiveConversation();
-    setMode("freestyle");
+    setSearchOpen(false);
+    setSearchQuery("");
+    try {
+      const convo = await getConversation(id);
+      setMode(convo.mode === "zero_to_one" ? "zero_to_one" : "freestyle");
+    } catch {
+      setMode("freestyle");
+    }
     router.push(`/c/${id}`);
   };
 
-  /** Delete a conversation with confirmation */
   const handleDeleteConversation = async (e: React.MouseEvent, id: string) => {
-    e.stopPropagation(); /* Don't navigate when clicking delete */
+    e.stopPropagation();
     try {
       await deleteConversation(id);
       setConversations((prev) => prev.filter((c) => c.id !== id));
-      /* If we deleted the active conversation, clear state and navigate home */
       if (id === activeConvoId) {
         clearNudges();
         clearActiveConversation();
@@ -114,7 +161,7 @@ export function Sidebar() {
         className="hidden md:flex"
         style={{
           width: 48, background: "#0a0a0a", flexDirection: "column",
-          alignItems: "center", paddingTop: 14, flexShrink: 0,
+          alignItems: "center", paddingTop: 14, gap: 10, flexShrink: 0,
         }}
       >
         <button
@@ -129,6 +176,20 @@ export function Sidebar() {
         >
           A
         </button>
+        <button
+          onClick={() => setCollapsed(false)}
+          title="Expand sidebar"
+          style={{
+            width: 30, height: 30, borderRadius: 8,
+            background: "transparent", border: "1px solid #222",
+            cursor: "pointer", color: "#888",
+            display: "flex", alignItems: "center", justifyContent: "center",
+          }}
+        >
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+            <path d="M6 4L10 8L6 12" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+          </svg>
+        </button>
       </div>
     );
   }
@@ -140,9 +201,9 @@ export function Sidebar() {
         width: 260, minWidth: 260, flexShrink: 0,
         background: "#0a0a0a", color: "#fff",
         flexDirection: "column", height: "100%",
+        position: "relative",
       }}
     >
-      {/* Header */}
       <div style={{
         display: "flex", alignItems: "center", justifyContent: "space-between",
         padding: "0 16px", height: 52, borderBottom: "1px solid #1a1a1a",
@@ -167,6 +228,7 @@ export function Sidebar() {
         </button>
         <button
           onClick={() => setCollapsed(true)}
+          title="Collapse sidebar"
           style={{
             background: "none", border: "none", color: "#555",
             cursor: "pointer", padding: 4, borderRadius: 4,
@@ -178,14 +240,19 @@ export function Sidebar() {
         </button>
       </div>
 
-      {/* Search + New */}
       <div style={{ padding: "10px 12px 4px", flexShrink: 0 }}>
-        <button style={{
-          width: "100%", display: "flex", alignItems: "center", gap: 8,
-          padding: "8px 12px", borderRadius: 10, background: "#141414",
-          border: "1px solid #1f1f1f", color: "#666", fontSize: 12,
-          cursor: "pointer",
-        }}>
+        <button
+          onClick={() => {
+            setSearchOpen(true);
+            setTimeout(() => searchInputRef.current?.focus(), 0);
+          }}
+          style={{
+            width: "100%", display: "flex", alignItems: "center", gap: 8,
+            padding: "8px 12px", borderRadius: 10, background: "#141414",
+            border: "1px solid #1f1f1f", color: "#666", fontSize: 12,
+            cursor: "pointer",
+          }}
+        >
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
             <circle cx="11" cy="11" r="8" /><path d="m21 21-4.3-4.3" />
           </svg>
@@ -209,29 +276,24 @@ export function Sidebar() {
         </button>
       </div>
 
-      {/* Conversations — real data from API */}
       <nav style={{ flex: 1, overflowY: "auto", padding: "8px 8px" }}>
         <div style={{ padding: "4px 8px", fontSize: 10, fontWeight: 600, color: "#555", textTransform: "uppercase", letterSpacing: "0.05em" }}>
           Recent
         </div>
 
-        {/* Loading state */}
         {isLoading && (
           <p style={{ padding: "8px 10px", fontSize: 12, color: "#444" }}>Loading...</p>
         )}
 
-        {/* Empty state */}
         {!isLoading && conversations.length === 0 && (
           <p style={{ padding: "8px 10px", fontSize: 12, color: "#444" }}>No conversations yet</p>
         )}
 
-        {/* Conversation list */}
         {conversations.map((convo) => {
           const isActive = convo.id === activeConvoId;
           return (
             <div
               key={convo.id}
-              className="sidebar-convo-item"
               style={{
                 position: "relative",
                 display: "flex", alignItems: "center",
@@ -271,19 +333,17 @@ export function Sidebar() {
                   <div style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                     {convo.title || "New conversation"}
                   </div>
-                  {/* Preview + timestamp */}
                   <div style={{
                     display: "flex", justifyContent: "space-between", gap: 4,
                     fontSize: 10, color: "#555", marginTop: 1,
                   }}>
                     <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: 1 }}>
-                      {convo.last_message_preview || "Empty"}
+                      {previewText(convo.last_message_preview)}
                     </span>
                     <span style={{ flexShrink: 0 }}>{relativeTime(convo.updated_at)}</span>
                   </div>
                 </div>
               </button>
-              {/* Delete button — appears on hover */}
               <button
                 className="delete-btn"
                 onClick={(e) => handleDeleteConversation(e, convo.id)}
@@ -313,10 +373,8 @@ export function Sidebar() {
             </div>
           );
         })}
-
       </nav>
 
-      {/* Footer */}
       <div style={{
         borderTop: "1px solid #1a1a1a", padding: "12px 16px",
         display: "flex", alignItems: "center", gap: 10, flexShrink: 0,
@@ -325,9 +383,88 @@ export function Sidebar() {
           width: 24, height: 24, borderRadius: 12, background: "#1f1f1f",
           display: "flex", alignItems: "center", justifyContent: "center",
           fontSize: 10, color: "#888", fontWeight: 500,
-        }}>G</div>
-        <span style={{ fontSize: 12, color: "#888" }}>Guest</span>
+        }}>Y</div>
+        <div style={{ minWidth: 0 }}>
+          <div style={{ fontSize: 12, color: "#888" }}>Your session</div>
+          <div style={{ fontSize: 10, color: "#555" }}>Private to this browser</div>
+        </div>
       </div>
+
+      {/* Search overlay */}
+      {searchOpen && (
+        <div style={{
+          position: "absolute", inset: 0, zIndex: 30,
+          background: "rgba(10,10,10,0.96)",
+          display: "flex", flexDirection: "column",
+        }}>
+          <div style={{ padding: 12, borderBottom: "1px solid #1a1a1a" }}>
+            <div style={{
+              display: "flex", alignItems: "center", gap: 8,
+              padding: "8px 12px", borderRadius: 10,
+              background: "#141414", border: "1px solid #2a2a2a",
+            }}>
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#666" strokeWidth="2">
+                <circle cx="11" cy="11" r="8" /><path d="m21 21-4.3-4.3" />
+              </svg>
+              <input
+                ref={searchInputRef}
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search conversations..."
+                style={{
+                  flex: 1, background: "transparent", border: "none",
+                  outline: "none", color: "#fff", fontSize: 13,
+                }}
+              />
+              <button
+                onClick={() => {
+                  setSearchOpen(false);
+                  setSearchQuery("");
+                  setSearchResults([]);
+                }}
+                style={{
+                  background: "none", border: "none", color: "#666",
+                  cursor: "pointer", fontSize: 11,
+                }}
+              >
+                Esc
+              </button>
+            </div>
+          </div>
+          <div style={{ flex: 1, overflowY: "auto", padding: 8 }}>
+            {searching && (
+              <p style={{ padding: 12, fontSize: 12, color: "#555" }}>Searching…</p>
+            )}
+            {!searching && searchQuery.trim().length >= 2 && searchResults.length === 0 && (
+              <p style={{ padding: 12, fontSize: 12, color: "#555" }}>No matches</p>
+            )}
+            {searchResults.map((r, i) => (
+              <button
+                key={`${r.conversation_id}-${i}`}
+                onClick={() => handleSelectConversation(r.conversation_id)}
+                style={{
+                  width: "100%", textAlign: "left",
+                  padding: "10px 12px", borderRadius: 8,
+                  background: "transparent", border: "none",
+                  color: "#ddd", cursor: "pointer", marginBottom: 4,
+                }}
+                onMouseEnter={(e) => { e.currentTarget.style.background = "#141414"; }}
+                onMouseLeave={(e) => { e.currentTarget.style.background = "transparent"; }}
+              >
+                <div style={{ fontSize: 13, fontWeight: 500, marginBottom: 4 }}>
+                  {r.conversation_title}
+                </div>
+                <div style={{
+                  fontSize: 11, color: "#666",
+                  overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap",
+                }}>
+                  {previewText(r.snippet)}
+                </div>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
     </aside>
   );
 }

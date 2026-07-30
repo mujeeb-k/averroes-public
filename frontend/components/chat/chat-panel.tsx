@@ -2,14 +2,12 @@
  * Chat Panel — The main chat experience.
  *
  * Manages the full chat flow:
- * 1. Shows welcome screen when no messages exist
- * 2. Renders message history with proper bubbles
- * 3. Streams AI responses with a blinking cursor
- * 4. Auto-scrolls to latest message
- * 5. Provides the chat input at the bottom
- * 6. Feeds prompts into the nudge engine for the commentator panel
+ * 1. Welcome screen / workshop placeholder / post-workshop handoff
+ * 2. Message history with streaming bubbles
+ * 3. Auto-scroll + file attachments
+ * 4. Auto-triggers the commentator after each Averroes reply
  *
- * Theme-aware: responds to Freestyle (light) / 0→1 (dark) mode.
+ * Theme-aware: Freestyle (light) / 0→1 (dark) until workshop handoff.
  */
 "use client";
 
@@ -17,7 +15,16 @@ import { useState, useRef, useEffect, useCallback } from "react";
 import { WelcomeScreen } from "./welcome-screen";
 import { ChatInput, type ChatInputHandle } from "./chat-input";
 import { MessageBubble } from "./message-bubble";
-import { createConversation, streamChat, getMessages, uploadFile, type FileInfo } from "@/lib/api";
+import {
+  createConversation,
+  streamChat,
+  getMessages,
+  getConversation,
+  uploadFile,
+  listFiles,
+  deleteFile,
+  type FileInfo,
+} from "@/lib/api";
 import { useTheme } from "@/lib/theme-context";
 import { useCommentator } from "@/lib/commentator-context";
 
@@ -40,7 +47,7 @@ export function ChatPanel({
   conversationId: initialConvoId,
   initialMessages = [],
 }: ChatPanelProps) {
-  const { mode, theme } = useTheme();
+  const { mode, setMode, theme, setPanelOpen } = useTheme();
   const {
     setConversationId,
     signalPendingCommentary,
@@ -50,17 +57,38 @@ export function ChatPanel({
     sendToWorkshop,
     activeMessages,
     workshopComplete,
+    workshopPrompt,
+    setWorkshopPrompt,
+    completeWorkshopHandoff,
   } = useCommentator();
   const [messages, setMessages] = useState<ChatMessage[]>(initialMessages);
   const [isLoading, setIsLoading] = useState(false);
   const [convoId, setConvoId] = useState<string | null>(initialConvoId);
   const [attachedFiles, setAttachedFiles] = useState<FileInfo[]>([]);
+  const [handoffDraft, setHandoffDraft] = useState("");
   const scrollRef = useRef<HTMLDivElement>(null);
   const chatInputRef = useRef<ChatInputHandle>(null);
 
-  /** Load existing messages when navigating to a conversation */
+  /** Load conversation mode + messages + files when navigating */
   useEffect(() => {
-    if (initialConvoId && initialMessages.length === 0) {
+    if (!initialConvoId) {
+      setMessages([]);
+      setAttachedFiles([]);
+      setConvoId(null);
+      return;
+    }
+
+    setConvoId(initialConvoId);
+
+    getConversation(initialConvoId)
+      .then((convo) => {
+        setMode(convo.mode === "zero_to_one" ? "zero_to_one" : "freestyle");
+      })
+      .catch(() => {
+        /* ignore */
+      });
+
+    if (initialMessages.length === 0) {
       getMessages(initialConvoId)
         .then((msgs) => {
           setMessages(
@@ -77,55 +105,56 @@ export function ChatPanel({
           /* API might not be running */
         });
     }
-  }, [initialConvoId, initialMessages.length]);
+
+    listFiles(initialConvoId)
+      .then(setAttachedFiles)
+      .catch(() => setAttachedFiles([]));
+  }, [initialConvoId, initialMessages.length, setMode]);
+
+  /** Keep handoff editor in sync with workshop prompt */
+  useEffect(() => {
+    if (workshopPrompt) {
+      setHandoffDraft(workshopPrompt);
+    }
+  }, [workshopPrompt]);
 
   /** Auto-scroll to the bottom when messages change */
   useEffect(() => {
     if (scrollRef.current) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
-  }, [messages]);
+  }, [messages, handoffDraft]);
 
   /** Sync conversation ID to commentator context */
   useEffect(() => {
     setConversationId(convoId);
   }, [convoId, setConversationId]);
 
-  /** When a refined prompt is set (user clicked "Use in chat"), inject it into the chat input.
-   *  Workshop messages are kept visible in the panel for context.
-   *  Mode stays as-is — no auto-switching to freestyle. */
+  /** Inject refined prompt from panel "Use in chat".
+   *  During post-workshop handoff the composer is hidden — update the center editor instead. */
   useEffect(() => {
-    if (refinedPrompt && chatInputRef.current) {
-      chatInputRef.current.setInput(refinedPrompt);
+    if (!refinedPrompt) return;
+    if (workshopComplete && messages.length === 0) {
+      setHandoffDraft(refinedPrompt);
+      setWorkshopPrompt(refinedPrompt);
       clearRefinedPrompt();
-      /* Don't clear workshop messages — user can scroll back for context.
-         Don't switch mode — 0→1 stays as 0→1. workshopComplete flag
-         ensures handleSend routes to main chat, not back to workshop. */
-    }
-  }, [refinedPrompt, clearRefinedPrompt]);
-
-  /** Handle sending a message — creates conversation if needed, streams response */
-  const handleSend = useCallback(async (message: string) => {
-    /* In 0→1 mode before workshop completes, route to workshop.
-       After workshop is done (workshopComplete), messages go to normal main chat
-       even though we're still in 0→1 dark theme. */
-    if (mode === "zero_to_one" && !workshopComplete) {
-      sendToWorkshop(message);
       return;
     }
+    if (chatInputRef.current) {
+      chatInputRef.current.setInput(refinedPrompt);
+      clearRefinedPrompt();
+    }
+  }, [refinedPrompt, clearRefinedPrompt, workshopComplete, messages.length, setWorkshopPrompt]);
 
+  /** Core send path for Averroes (freestyle / post-workshop) */
+  const sendToAverroes = useCallback(async (message: string, options?: { fromWorkshop?: boolean }) => {
     let activeConvoId = convoId;
 
-    /* Step 1: Create conversation if this is the first message */
     if (!activeConvoId) {
       try {
         const convo = await createConversation("regular");
         activeConvoId = convo.id;
         setConvoId(activeConvoId);
-        /* Update URL bar without remounting the component.
-           router.push() would navigate to /c/[id] and mount a NEW ChatPanel,
-           losing our in-progress messages and stream. replaceState keeps
-           this component alive while showing the correct URL. */
         window.history.replaceState(null, "", `/c/${activeConvoId}`);
       } catch {
         setMessages((prev) => [
@@ -136,10 +165,13 @@ export function ChatPanel({
       }
     }
 
-    /* Step 2b: Signal that commentary is incoming — shows shimmer in panel immediately */
+    if (options?.fromWorkshop) {
+      await completeWorkshopHandoff(message);
+      setMode("freestyle");
+    }
+
     signalPendingCommentary();
 
-    /* Step 3: Add user message to UI immediately */
     const userMsg: ChatMessage = {
       id: `user-${Date.now()}`,
       role: "user",
@@ -147,7 +179,6 @@ export function ChatPanel({
     };
     setMessages((prev) => [...prev, userMsg]);
 
-    /* Step 4: Add empty assistant message (will be filled by stream) */
     const assistantId = `asst-${Date.now()}`;
     setMessages((prev) => [
       ...prev,
@@ -155,13 +186,11 @@ export function ChatPanel({
     ]);
     setIsLoading(true);
 
-    /* Step 5: Stream the response from the backend */
     let fullResponse = "";
     try {
       for await (const event of streamChat(activeConvoId, message)) {
         if (event.type === "chunk" && event.content) {
           fullResponse += event.content;
-          /* Append each token to the streaming message */
           setMessages((prev) =>
             prev.map((m) =>
               m.id === assistantId
@@ -170,7 +199,6 @@ export function ChatPanel({
             )
           );
         } else if (event.type === "done") {
-          /* Mark streaming complete */
           setMessages((prev) =>
             prev.map((m) =>
               m.id === assistantId
@@ -178,13 +206,10 @@ export function ChatPanel({
                 : m
             )
           );
-          /* Step 6: Run post-response analysis (heuristic, zero cost) */
           runResponseAnalysis(message, fullResponse);
         } else if (event.type === "title" && event.title) {
-          /* Title generated — notify sidebar to refetch */
           window.dispatchEvent(new CustomEvent("conversation-updated"));
         } else if (event.type === "error") {
-          /* Show error in the assistant bubble */
           setMessages((prev) =>
             prev.map((m) =>
               m.id === assistantId
@@ -194,23 +219,54 @@ export function ChatPanel({
           );
         }
       }
-    } catch {
-      /* Network error — update the assistant bubble */
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Connection error. Check that the backend is running.";
       setMessages((prev) =>
         prev.map((m) =>
           m.id === assistantId
-            ? { ...m, content: "Connection error. Check that the backend is running on port 8000.", isStreaming: false }
+            ? { ...m, content: msg, isStreaming: false }
             : m
         )
       );
     } finally {
       setIsLoading(false);
+      window.dispatchEvent(new CustomEvent("conversation-updated"));
     }
-  }, [convoId, mode, workshopComplete, signalPendingCommentary, runResponseAnalysis, messages]);
+  }, [
+    convoId,
+    completeWorkshopHandoff,
+    setMode,
+    signalPendingCommentary,
+    runResponseAnalysis,
+  ]);
 
-  /** Handle file attachment — creates conversation first if needed, then uploads.
-   *  In 0→1 mode: auto-triggers the workshop about the attached document so the
-   *  commentator opens the conversation ("I see you've attached X — let's build a prompt for it"). */
+  /** Handle sending a message — workshop vs Averroes */
+  const handleSend = useCallback(async (message: string) => {
+    if (mode === "zero_to_one" && !workshopComplete) {
+      sendToWorkshop(message);
+      return;
+    }
+
+    /* If we're still on the post-workshop handoff screen, treat send as handoff */
+    if (workshopComplete && messages.length === 0) {
+      await sendToAverroes(message, { fromWorkshop: true });
+      return;
+    }
+
+    await sendToAverroes(message, {
+      fromWorkshop: workshopComplete && mode === "zero_to_one",
+    });
+  }, [mode, workshopComplete, messages.length, sendToWorkshop, sendToAverroes]);
+
+  /** Primary CTA on the center handoff card */
+  const handleSendHandoff = useCallback(async () => {
+    const prompt = handoffDraft.trim() || workshopPrompt?.trim();
+    if (!prompt || isLoading) return;
+    setWorkshopPrompt(prompt);
+    await sendToAverroes(prompt, { fromWorkshop: true });
+  }, [handoffDraft, workshopPrompt, isLoading, setWorkshopPrompt, sendToAverroes]);
+
+  /** Handle file attachment */
   const handleFileAttach = useCallback(async (file: File) => {
     let activeConvoId = convoId;
     if (!activeConvoId) {
@@ -227,21 +283,27 @@ export function ChatPanel({
       const uploaded = await uploadFile(activeConvoId, file);
       setAttachedFiles((prev) => [...prev, uploaded]);
 
-      /* In 0→1 mode, automatically kick off the workshop with the file as the starting context.
-         The commentator will open with questions about what the user wants to do with the doc. */
-      if (mode === "zero_to_one") {
+      if (mode === "zero_to_one" && !workshopComplete) {
         sendToWorkshop(`I've attached "${file.name}" — help me craft a prompt around it.`);
       }
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : "Upload failed";
       alert(msg);
     }
-  }, [convoId, mode, sendToWorkshop]);
+  }, [convoId, mode, workshopComplete, sendToWorkshop]);
 
-  /** Remove an attached file from local state (file stays in DB but won't affect new messages) */
-  const handleFileRemove = useCallback((fileId: string) => {
+  /** Remove an attached file from UI and server */
+  const handleFileRemove = useCallback(async (fileId: string) => {
     setAttachedFiles((prev) => prev.filter((f) => f.id !== fileId));
+    try {
+      await deleteFile(fileId);
+    } catch {
+      /* Local chip already removed */
+    }
   }, []);
+
+  const showHandoff =
+    messages.length === 0 && workshopComplete && Boolean(workshopPrompt || handoffDraft);
 
   return (
     <div style={{
@@ -249,35 +311,25 @@ export function ChatPanel({
       background: theme.bg,
       transition: "background 0.4s ease",
     }}>
-      {/* ===== MESSAGE AREA =====
-          Scrollable container for messages or welcome screen */}
       <div ref={scrollRef} style={{ flex: 1, overflowY: "auto" }}>
-        {/* In 0→1 mode with active workshop (not yet complete), show dimmed placeholder */}
         {messages.length === 0 && mode === "zero_to_one" && activeMessages.length > 0 && !workshopComplete ? (
           <WorkshopPlaceholder theme={theme} />
-        ) : messages.length === 0 && workshopComplete ? (
-          /* Clean empty state after workshop — just a hint, no welcome screen */
-          <div style={{
-            flex: 1, display: "flex", alignItems: "center", justifyContent: "center",
-            padding: 48,
-          }}>
-            <p style={{
-              fontSize: 14, color: theme.textTertiary,
-              textAlign: "center", lineHeight: 1.6,
-              maxWidth: 340,
-            }}>
-              Review your refined prompt below, edit if needed, and send.
-            </p>
-          </div>
+        ) : showHandoff ? (
+          <WorkshopHandoff
+            theme={theme}
+            value={handoffDraft}
+            onChange={setHandoffDraft}
+            onSend={handleSendHandoff}
+            onKeepRefining={() => setPanelOpen(true)}
+            isLoading={isLoading}
+          />
         ) : messages.length === 0 ? (
-          /* Show welcome screen when no messages */
           <WelcomeScreen onSelectPrompt={handleSend} />
         ) : (
-          /* Render message history */
           <div style={{
-            maxWidth: 720, margin: "0 auto",
-            padding: "24px 16px",
-            display: "flex", flexDirection: "column", gap: 24,
+            maxWidth: 720, margin: "0 auto", width: "100%",
+            padding: "28px 20px 32px",
+            display: "flex", flexDirection: "column", gap: 28,
           }}>
             {messages.map((msg) => (
               <MessageBubble
@@ -291,22 +343,144 @@ export function ChatPanel({
         )}
       </div>
 
-      {/* ===== CHAT INPUT =====
-          Always pinned to the bottom of the panel */}
-      <ChatInput
-        ref={chatInputRef}
-        onSubmit={handleSend}
-        isLoading={isLoading}
-        attachedFiles={attachedFiles}
-        onFileAttach={handleFileAttach}
-        onFileRemove={handleFileRemove}
-      />
+      {/* Hide the bottom composer during center handoff — CTA lives on the card */}
+      {!showHandoff && (
+        <ChatInput
+          ref={chatInputRef}
+          onSubmit={handleSend}
+          isLoading={isLoading}
+          placeholder={
+            mode === "zero_to_one" && !workshopComplete
+              ? "Describe what you want to create..."
+              : "Message Averroes..."
+          }
+          attachedFiles={attachedFiles}
+          onFileAttach={handleFileAttach}
+          onFileRemove={handleFileRemove}
+        />
+      )}
     </div>
   );
 }
 
-/** Workshop status phrases — rotate while the commentator refines the prompt.
- *  Apple setup-screen inspired: calm, purposeful, one phrase at a time. */
+/** Center-stage review after workshop completes */
+function WorkshopHandoff({
+  theme,
+  value,
+  onChange,
+  onSend,
+  onKeepRefining,
+  isLoading,
+}: {
+  theme: ReturnType<typeof useTheme>["theme"];
+  value: string;
+  onChange: (v: string) => void;
+  onSend: () => void;
+  onKeepRefining: () => void;
+  isLoading: boolean;
+}) {
+  return (
+    <div style={{
+      flex: 1, display: "flex", alignItems: "center", justifyContent: "center",
+      padding: "32px 20px 48px",
+      minHeight: "100%",
+    }}>
+      <div style={{
+        width: "100%", maxWidth: 640,
+        display: "flex", flexDirection: "column", gap: 16,
+      }}>
+        <div style={{ textAlign: "center", marginBottom: 4 }}>
+          <p style={{
+            fontSize: 11, fontWeight: 600, letterSpacing: "0.08em",
+            textTransform: "uppercase", color: theme.accent, marginBottom: 8,
+          }}>
+            Refined prompt
+          </p>
+          <h2 style={{
+            fontSize: 22, fontWeight: 600, color: theme.text,
+            letterSpacing: "-0.03em", marginBottom: 8,
+          }}>
+            Ready for Averroes
+          </h2>
+          <p style={{
+            fontSize: 14, color: theme.textSecondary, lineHeight: 1.55,
+            maxWidth: 420, margin: "0 auto",
+          }}>
+            This is the prompt Averroes will run — not the finished draft. Edit anything, then send.
+          </p>
+        </div>
+
+        <textarea
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          rows={10}
+          style={{
+            width: "100%",
+            resize: "vertical",
+            minHeight: 180,
+            padding: "16px 18px",
+            borderRadius: 16,
+            border: `1px solid ${theme.border}`,
+            background: theme.bgSecondary,
+            color: theme.text,
+            fontSize: 14,
+            lineHeight: 1.55,
+            fontFamily: "inherit",
+            outline: "none",
+            boxShadow: "0 1px 2px rgba(0,0,0,0.04)",
+          }}
+        />
+
+        <div style={{
+          display: "flex", gap: 10, flexWrap: "wrap",
+          justifyContent: "center", marginTop: 4,
+        }}>
+          <button
+            type="button"
+            onClick={onSend}
+            disabled={!value.trim() || isLoading}
+            style={{
+              padding: "11px 22px",
+              borderRadius: 12,
+              border: "none",
+              background: theme.buttonBg,
+              color: theme.buttonText,
+              fontSize: 14, fontWeight: 600,
+              cursor: !value.trim() || isLoading ? "default" : "pointer",
+              opacity: !value.trim() || isLoading ? 0.5 : 1,
+              display: "inline-flex", alignItems: "center", gap: 8,
+            }}
+          >
+            {isLoading ? "Sending…" : "Send to Averroes"}
+            {!isLoading && (
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none"
+                stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M5 12h14M12 5l7 7-7 7" />
+              </svg>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={onKeepRefining}
+            disabled={isLoading}
+            style={{
+              padding: "11px 18px",
+              borderRadius: 12,
+              border: `1px solid ${theme.border}`,
+              background: "transparent",
+              color: theme.textSecondary,
+              fontSize: 14, fontWeight: 500,
+              cursor: "pointer",
+            }}
+          >
+            Keep refining
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 const WORKSHOP_PHRASES = [
   "Refining your prompt",
   "Sharpening the details",
@@ -314,12 +488,9 @@ const WORKSHOP_PHRASES = [
   "Almost there",
 ];
 
-/** Apple-style placeholder shown in the dimmed main area during 0→1 workshop.
- *  Features: subtle dim overlay, sparkle icon, rotating status text with shimmer gradient. */
 function WorkshopPlaceholder({ theme }: { theme: ReturnType<typeof useTheme>["theme"] }) {
   const [phraseIndex, setPhraseIndex] = useState(0);
 
-  /* Rotate through phrases every 4 seconds */
   useEffect(() => {
     const interval = setInterval(() => {
       setPhraseIndex((prev) => (prev + 1) % WORKSHOP_PHRASES.length);
@@ -334,7 +505,6 @@ function WorkshopPlaceholder({ theme }: { theme: ReturnType<typeof useTheme>["th
       position: "relative",
       minHeight: "100%",
     }}>
-      {/* Dim overlay — pushes visual focus to the red panel */}
       <div style={{
         position: "absolute", inset: 0,
         background: "rgba(0, 0, 0, 0.4)",
@@ -342,13 +512,11 @@ function WorkshopPlaceholder({ theme }: { theme: ReturnType<typeof useTheme>["th
         WebkitBackdropFilter: "blur(2px)",
       }} />
 
-      {/* Centered content */}
       <div style={{
         position: "relative", zIndex: 1,
         display: "flex", flexDirection: "column",
         alignItems: "center", gap: 16,
       }}>
-        {/* Sparkle icon with gentle pulse */}
         <div style={{
           color: theme.accent, opacity: 0.6,
           animation: "thinking-sparkle 3s ease-in-out infinite",
@@ -359,13 +527,11 @@ function WorkshopPlaceholder({ theme }: { theme: ReturnType<typeof useTheme>["th
           </svg>
         </div>
 
-        {/* Rotating status text with shimmer gradient — Apple setup screen feel */}
         <div
           key={phraseIndex}
           style={{
             fontSize: 15, fontWeight: 500, letterSpacing: "-0.01em",
             textAlign: "center", lineHeight: 1.6,
-            /* Shimmer gradient text effect */
             background: "linear-gradient(90deg, rgba(255,255,255,0.4) 0%, rgba(255,255,255,0.8) 50%, rgba(255,255,255,0.4) 100%)",
             backgroundSize: "200% 100%",
             WebkitBackgroundClip: "text",
@@ -377,11 +543,12 @@ function WorkshopPlaceholder({ theme }: { theme: ReturnType<typeof useTheme>["th
           {WORKSHOP_PHRASES[phraseIndex]}
         </div>
 
-        {/* Subtle arrow pointing right */}
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none"
-          stroke="rgba(255,255,255,0.25)" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-          <path d="M5 12h14M12 5l7 7-7 7" />
-        </svg>
+        <p style={{
+          fontSize: 12, color: "rgba(255,255,255,0.35)",
+          textAlign: "center", maxWidth: 260, lineHeight: 1.5,
+        }}>
+          Answer The Commentator on the right — your prompt takes shape there.
+        </p>
       </div>
     </div>
   );

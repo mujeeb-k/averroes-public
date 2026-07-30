@@ -15,12 +15,19 @@ import {
   createContext,
   useContext,
   useState,
+  useEffect,
   useCallback,
   useRef,
   type ReactNode,
 } from "react";
-import type { Nudge } from "@/lib/nudge-engine";
-import { streamCoach, streamWorkshop, createConversation } from "@/lib/api";
+import {
+  streamCoach,
+  streamWorkshop,
+  createConversation,
+  rateCoaching,
+  getCoachMessages,
+  sendWorkshopPrompt,
+} from "@/lib/api";
 import { useTheme } from "@/lib/theme-context";
 
 /* ========================================
@@ -30,18 +37,19 @@ import { useTheme } from "@/lib/theme-context";
 /** A message in the commentator's active conversation */
 export interface CommentatorMessage {
   id: string;
-  type: "nudge" | "user" | "commentator" | "system";
+  type: "user" | "commentator" | "system";
   content: string;
   timestamp: Date;
-  nudge?: Nudge;
   isStreaming?: boolean;
   /** Server-extracted refined prompt — set on done event, avoids client-side regex parsing */
   refinedPrompt?: string | null;
+  /** DB ID of this coaching message — needed to submit ratings */
+  coachMessageId?: string;
+  /** User's rating for this message: +1 thumbs up, -1 thumbs down, undefined = unrated */
+  rating?: 1 | -1;
 }
 
 interface CommentatorContextValue {
-  /** Current nudges from heuristic analysis */
-  nudges: Nudge[];
 
   /** Messages in active coaching conversation */
   activeMessages: CommentatorMessage[];
@@ -64,12 +72,17 @@ interface CommentatorContextValue {
   /** Set a refined prompt (from commentator → chat input) */
   setRefinedPrompt: (prompt: string) => void;
 
-  /** Workshop-extracted prompt — displayed as card, NOT auto-injected.
-   *  User must click "Use in chat" to move it to refinedPrompt → chat input. */
+  /** Workshop-extracted prompt — shown in center handoff + panel card */
   workshopPrompt: string | null;
 
   /** Whether the workshop has completed (prompt card shown, waiting for user action) */
   workshopComplete: boolean;
+
+  /** Update the workshop prompt text (center handoff edits) */
+  setWorkshopPrompt: (prompt: string | null) => void;
+
+  /** Flip DB mode to regular after the user sends the refined prompt to Averroes */
+  completeWorkshopHandoff: (prompt: string) => Promise<void>;
 
   /** True from when user sends a message until the auto-commentator starts streaming.
    *  Used to show the "Pondering..." shimmer while the main chat is still responding. */
@@ -87,7 +100,7 @@ interface CommentatorContextValue {
   /** Send a message to the commentator (Active coaching) */
   sendToCommentator: (message: string) => Promise<void>;
 
-  /** Clear all nudges (e.g. when starting a new conversation) */
+  /** Reset commentator state (e.g. when starting a new conversation) */
   clearNudges: () => void;
 
   /** Clear the active conversation */
@@ -95,6 +108,10 @@ interface CommentatorContextValue {
 
   /** Send a message to the 0→1 workshop (creates conversation if needed) */
   sendToWorkshop: (message: string) => Promise<void>;
+
+  /** Rate a commentator observation (+1 thumbs up, -1 thumbs down).
+   *  Updates local state immediately for instant UI feedback, then persists to backend. */
+  rateMessage: (messageId: string, rating: 1 | -1) => Promise<void>;
 }
 
 /* ========================================
@@ -115,8 +132,7 @@ export function useCommentator(): CommentatorContextValue {
    ======================================== */
 
 export function CommentatorProvider({ children }: { children: ReactNode }) {
-  const { setCommentatorState, setMode } = useTheme();
-  const [nudges, setNudges] = useState<Nudge[]>([]);
+  const { setCommentatorState } = useTheme();
   const [activeMessages, setActiveMessages] = useState<CommentatorMessage[]>([]);
   const [isCommentatorStreaming, setIsCommentatorStreaming] = useState(false);
   /* True from message send until auto-commentator starts — drives the panel shimmer */
@@ -131,6 +147,67 @@ export function CommentatorProvider({ children }: { children: ReactNode }) {
   /* Ref to track the latest conversation ID in async callbacks */
   const convoIdRef = useRef<string | null>(null);
   convoIdRef.current = conversationId;
+
+  /* Tracks which conversation we last loaded history for — prevents double-loads
+     and lets clearActiveConversation signal that a reload is needed next time. */
+  const historyLoadedForRef = useRef<string | null>(null);
+
+  /* Load coach message history when navigating to an existing conversation.
+     Runs whenever conversationId is set to a new non-null value.
+     Skipped if streaming is active (active session takes precedence). */
+  useEffect(() => {
+    if (!conversationId) return;
+    if (historyLoadedForRef.current === conversationId) return;
+    historyLoadedForRef.current = conversationId;
+
+    getCoachMessages(conversationId)
+      .then((history) => {
+        /* Stale check: if the user navigated away while fetching, discard results */
+        if (convoIdRef.current !== conversationId) return;
+        if (!history.length) return;
+
+        const mapped: CommentatorMessage[] = [];
+        for (const msg of history) {
+          /* manual + workshop: the user typed something in the panel — show it as a bubble.
+             auto: user_prompt is the main chat message that triggered the observation —
+             it lives in the main chat already, so no duplicate bubble in the panel. */
+          if (msg.coach_type !== "auto" && msg.user_prompt) {
+            mapped.push({
+              id: `history-user-${msg.id}`,
+              type: "user",
+              content: msg.user_prompt,
+              timestamp: new Date(msg.created_at),
+            });
+          }
+          mapped.push({
+            id: msg.id,
+            type: "commentator",
+            content: msg.coach_response,
+            timestamp: new Date(msg.created_at),
+            isStreaming: false,
+            refinedPrompt: msg.refined_prompt ?? null,
+            coachMessageId: msg.id,
+            rating: msg.rating != null ? (msg.rating as 1 | -1) : undefined,
+          });
+        }
+
+        setActiveMessages(mapped);
+        setCommentatorState("active");
+
+        /* Restore workshop state only when a turn was marked READY */
+        const lastWorkshop = [...history].reverse().find(
+          (m) =>
+            m.coach_type === "workshop" &&
+            m.refined_prompt &&
+            m.coach_response.includes("[WORKSHOP_READY]"),
+        );
+        if (lastWorkshop?.refined_prompt) {
+          setWorkshopPrompt(lastWorkshop.refined_prompt);
+          setWorkshopComplete(true);
+        }
+      })
+      .catch(() => { /* fail silently — panel stays dormant */ });
+  }, [conversationId, setCommentatorState]);
 
   /** Signal that commentary is incoming — shows the panel shimmer immediately.
    *  Called when the user sends a message, before the main chat even responds. */
@@ -150,12 +227,9 @@ export function CommentatorProvider({ children }: { children: ReactNode }) {
       const cId = convoIdRef.current;
       if (!cId) return;
 
-      /* Clear pending shimmer and previous messages — fresh observation for each exchange */
+      /* Keep workshop + prior coach history — append the new observation */
       setIsPendingCommentary(false);
-      setActiveMessages([]);
-      setNudges([]);
 
-      /* Add empty commentator message for streaming */
       const commentatorId = `auto-coach-${Date.now()}`;
       const commentatorMsg: CommentatorMessage = {
         id: commentatorId,
@@ -165,7 +239,7 @@ export function CommentatorProvider({ children }: { children: ReactNode }) {
         isStreaming: true,
       };
 
-      setActiveMessages([commentatorMsg]);
+      setActiveMessages((prev) => [...prev, commentatorMsg]);
       setIsCommentatorStreaming(true);
       setCommentatorState("active");
 
@@ -183,26 +257,37 @@ export function CommentatorProvider({ children }: { children: ReactNode }) {
             setActiveMessages((prev) =>
               prev.map((m) =>
                 m.id === commentatorId
-                  ? { ...m, isStreaming: false, refinedPrompt: event.refined_prompt }
+                  ? { ...m, isStreaming: false, refinedPrompt: event.refined_prompt, coachMessageId: event.coach_message_id }
                   : m,
               ),
             );
           } else if (event.type === "error") {
             setActiveMessages((prev) =>
-              prev.map((m) =>
-                m.id === commentatorId
-                  ? { ...m, content: event.message || "Something went wrong.", isStreaming: false }
-                  : m,
-              ),
+              prev.map((m) => {
+                if (m.id !== commentatorId) return m;
+                /* Keep any tokens already streamed — don't wipe a half observation */
+                const kept = m.content?.trim();
+                return {
+                  ...m,
+                  content: kept || event.message || "Something went wrong.",
+                  isStreaming: false,
+                };
+              }),
             );
           }
         }
       } catch {
-        /* Commentator failure shouldn't break the main chat — fail silently */
+        /* Keep partial content if the stream dropped mid-sentence */
         setActiveMessages((prev) =>
           prev.map((m) =>
             m.id === commentatorId
-              ? { ...m, content: "", isStreaming: false }
+              ? {
+                  ...m,
+                  content: m.content?.trim()
+                    ? m.content
+                    : "Commentator interrupted — send another message to retry.",
+                  isStreaming: false,
+                }
               : m,
           ),
         );
@@ -213,13 +298,9 @@ export function CommentatorProvider({ children }: { children: ReactNode }) {
     [setCommentatorState],
   );
 
-  /** Analyze an LLM response and auto-trigger commentator for prompt suggestion.
-   *  We skip setting heuristic nudges here because autoTriggerCommentator immediately
-   *  clears them anyway — setting then clearing causes a distracting flash. */
+  /** Auto-trigger the commentator after each chat exchange (LLM call). */
   const runResponseAnalysis = useCallback(
     (prompt: string, _response: string) => {
-      /* Auto-trigger the commentator to generate a prompt suggestion (LLM call).
-         This clears nudges and replaces them with a shimmer → streaming commentary. */
       autoTriggerCommentator(prompt);
     },
     [autoTriggerCommentator],
@@ -267,17 +348,21 @@ export function CommentatorProvider({ children }: { children: ReactNode }) {
             setActiveMessages((prev) =>
               prev.map((m) =>
                 m.id === commentatorId
-                  ? { ...m, isStreaming: false, refinedPrompt: event.refined_prompt }
+                  ? { ...m, isStreaming: false, refinedPrompt: event.refined_prompt, coachMessageId: event.coach_message_id }
                   : m,
               ),
             );
           } else if (event.type === "error") {
             setActiveMessages((prev) =>
-              prev.map((m) =>
-                m.id === commentatorId
-                  ? { ...m, content: event.message || "Something went wrong.", isStreaming: false }
-                  : m,
-              ),
+              prev.map((m) => {
+                if (m.id !== commentatorId) return m;
+                const kept = m.content?.trim();
+                return {
+                  ...m,
+                  content: kept || event.message || "Something went wrong.",
+                  isStreaming: false,
+                };
+              }),
             );
           }
         }
@@ -285,7 +370,13 @@ export function CommentatorProvider({ children }: { children: ReactNode }) {
         setActiveMessages((prev) =>
           prev.map((m) =>
             m.id === commentatorId
-              ? { ...m, content: "Connection error. Is the backend running?", isStreaming: false }
+              ? {
+                  ...m,
+                  content: m.content?.trim()
+                    ? m.content
+                    : "Connection error. Is the backend running?",
+                  isStreaming: false,
+                }
               : m,
           ),
         );
@@ -348,11 +439,13 @@ export function CommentatorProvider({ children }: { children: ReactNode }) {
               ),
             );
           } else if (event.type === "done") {
-            /* Store the server-extracted refined prompt on the message — no client-side parsing */
+            /* Only attach refinedPrompt when the server signals the workshop is ready.
+               Intermediate exchanges don't get a card — the prompt isn't final yet.
+               Always store coachMessageId so rating thumbs work on workshop messages too. */
             setActiveMessages((prev) =>
               prev.map((m) =>
                 m.id === commentatorId
-                  ? { ...m, isStreaming: false, refinedPrompt: event.refined_prompt }
+                  ? { ...m, isStreaming: false, refinedPrompt: event.workshop_ready ? event.refined_prompt : null, coachMessageId: event.coach_message_id }
                   : m,
               ),
             );
@@ -367,11 +460,15 @@ export function CommentatorProvider({ children }: { children: ReactNode }) {
             window.dispatchEvent(new CustomEvent("conversation-updated"));
           } else if (event.type === "error") {
             setActiveMessages((prev) =>
-              prev.map((m) =>
-                m.id === commentatorId
-                  ? { ...m, content: event.message || "Something went wrong.", isStreaming: false }
-                  : m,
-              ),
+              prev.map((m) => {
+                if (m.id !== commentatorId) return m;
+                const kept = m.content?.trim();
+                return {
+                  ...m,
+                  content: kept || event.message || "Something went wrong.",
+                  isStreaming: false,
+                };
+              }),
             );
           }
         }
@@ -379,7 +476,13 @@ export function CommentatorProvider({ children }: { children: ReactNode }) {
         setActiveMessages((prev) =>
           prev.map((m) =>
             m.id === commentatorId
-              ? { ...m, content: "Connection error. Is the backend running?", isStreaming: false }
+              ? {
+                  ...m,
+                  content: m.content?.trim()
+                    ? m.content
+                    : "Connection error. Is the backend running?",
+                  isStreaming: false,
+                }
               : m,
           ),
         );
@@ -391,11 +494,12 @@ export function CommentatorProvider({ children }: { children: ReactNode }) {
   );
 
   const clearNudges = useCallback(() => {
-    setNudges([]);
     setCommentatorState("dormant");
   }, [setCommentatorState]);
 
   const clearActiveConversation = useCallback(() => {
+    /* Reset the history-loaded ref so navigating back to the same convo reloads */
+    historyLoadedForRef.current = null;
     setActiveMessages([]);
     setIsCommentatorStreaming(false);
     setIsPendingCommentary(false);
@@ -408,10 +512,41 @@ export function CommentatorProvider({ children }: { children: ReactNode }) {
     setRefinedPrompt(null);
   }, []);
 
+  /** After the user sends the refined prompt to Averroes, flip DB mode to regular. */
+  const completeWorkshopHandoff = useCallback(async (prompt: string) => {
+    const cId = convoIdRef.current;
+    if (!cId) return;
+    try {
+      await sendWorkshopPrompt(cId, prompt);
+    } catch {
+      /* Non-fatal — UI already switches to freestyle; DB mode may lag */
+    }
+  }, []);
+
+  /** Rate a commentator observation. Updates local state immediately for instant
+   *  UI feedback (no waiting for round-trip), then fires the API call in the background. */
+  const rateMessage = useCallback(async (messageId: string, rating: 1 | -1) => {
+    setActiveMessages((prev) =>
+      prev.map((m) =>
+        m.id === messageId
+          ? { ...m, rating: m.rating === rating ? undefined : rating }
+          : m,
+      ),
+    );
+
+    const msg = activeMessages.find((m) => m.id === messageId);
+    if (!msg?.coachMessageId) return;
+
+    try {
+      await rateCoaching(msg.coachMessageId, rating);
+    } catch {
+      /* Silently ignore — local UI state already updated */
+    }
+  }, [activeMessages]);
+
   return (
     <CommentatorContext.Provider
       value={{
-        nudges,
         activeMessages,
         isCommentatorStreaming,
         conversationId,
@@ -421,6 +556,8 @@ export function CommentatorProvider({ children }: { children: ReactNode }) {
         setRefinedPrompt,
         workshopPrompt,
         workshopComplete,
+        setWorkshopPrompt,
+        completeWorkshopHandoff,
         isPendingCommentary,
         signalPendingCommentary,
         runResponseAnalysis,
@@ -428,6 +565,7 @@ export function CommentatorProvider({ children }: { children: ReactNode }) {
         clearNudges,
         clearActiveConversation,
         sendToWorkshop,
+        rateMessage,
       }}
     >
       {children}

@@ -11,7 +11,7 @@
  */
 "use client";
 
-import { createContext, useContext, useState, useCallback, type ReactNode } from "react";
+import { createContext, useContext, useState, useCallback, useEffect, type ReactNode } from "react";
 
 /* ========================================
    Types
@@ -21,15 +21,13 @@ import { createContext, useContext, useState, useCallback, type ReactNode } from
 export type AppMode = "freestyle" | "zero_to_one";
 
 /** Commentator panel states — controls what the panel shows and whether LLM calls happen */
-export type CommentatorState = "dormant" | "nudging" | "active";
+export type CommentatorState = "dormant" | "active";
 
 interface ThemeContextValue {
   /** Current mode — determines theme colors */
   mode: AppMode;
   /** Switch to a specific mode */
   setMode: (mode: AppMode) => void;
-  /** Toggle between modes */
-  toggleMode: () => void;
 
   /** Current commentator state */
   commentatorState: CommentatorState;
@@ -79,9 +77,6 @@ export interface ThemeColors {
 
   /* Commentator panel specific */
   panelAccent: string;     /* Panel accent color (blue in Freestyle, red in 0→1) */
-  nudgeBg: string;         /* Nudge message background */
-  nudgeText: string;       /* Nudge message text */
-  nudgeBorder: string;     /* Nudge message border */
 }
 
 /* ========================================
@@ -113,9 +108,6 @@ const FREESTYLE_THEME: ThemeColors = {
   sidebarText: "#ffffff",
 
   panelAccent: "#6366f1",     /* Blue/periwinkle — panel accent */
-  nudgeBg: "rgba(255, 255, 255, 0.15)",
-  nudgeText: "#ffffff",
-  nudgeBorder: "rgba(255, 255, 255, 0.2)",
 };
 
 /** 0→1 — dark mode. Red/coral accents. */
@@ -143,9 +135,6 @@ const ZERO_TO_ONE_THEME: ThemeColors = {
   sidebarText: "#ffffff",
 
   panelAccent: "#dc4a4a",     /* Red/coral — panel accent */
-  nudgeBg: "rgba(255, 255, 255, 0.12)",
-  nudgeText: "#ffffff",
-  nudgeBorder: "rgba(255, 255, 255, 0.18)",
 };
 
 /* ========================================
@@ -168,11 +157,12 @@ export function useTheme(): ThemeContextValue {
 export function ThemeProvider({ children }: { children: ReactNode }) {
   const [mode, setMode] = useState<AppMode>("freestyle");
   const [commentatorState, setCommentatorState] = useState<CommentatorState>("dormant");
-  const [isPanelOpen, setPanelOpen] = useState(true); /* Panel visible by default */
+  const [isPanelOpen, setPanelOpen] = useState(true); /* Desktop default: open */
 
-  /** Toggle between Freestyle and 0→1 */
-  const toggleMode = useCallback(() => {
-    setMode((prev) => (prev === "freestyle" ? "zero_to_one" : "freestyle"));
+  /* On mobile, start with the panel closed so chat isn't covered */
+  useEffect(() => {
+    const mq = window.matchMedia("(max-width: 767px)");
+    if (mq.matches) setPanelOpen(false);
   }, []);
 
   /** Toggle panel open/closed */
@@ -188,7 +178,6 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
       value={{
         mode,
         setMode,
-        toggleMode,
         commentatorState,
         setCommentatorState,
         isPanelOpen,

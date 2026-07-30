@@ -6,7 +6,7 @@
  * The ThemeProvider wraps everything so all children can access
  * the current mode (Freestyle/0→1), theme colors, and commentator state.
  *
- * Mode toggle lives in the Commentator Panel (panel "owns" the mode).
+ * Mode toggle lives on the welcome screen (Freestyle vs 0→1).
  *
  * Uses dvh for proper mobile viewport height.
  */

@@ -1,13 +1,13 @@
 # Averroes: AI Prompt Coach
 
-Averroes is a small web app for chatting with an LLM while a separate coach model reads each exchange, critiques weak prompting, and suggests tighter wording so the main model gets better instructions.
+Averroes is **chat with a parallel coach**. You talk to the assistant in the main thread; when its reply finishes, **a second completion** reads that exchange (plus workshop history if you used it), notes what was fuzzy in how you asked, and suggests **rewritten wording** you can drop back into the box. The assistant never sees that side channel. In normal use that means **two LLM calls per back-and-forth** unless you rip out the auto-coach.
 
-The main thread works like ordinary chat. After each assistant reply, **the Commentator** runs automatically on the same conversation: it reacts to what was actually said and proposes a refined prompt you can paste back. **Workshop mode** is for bootstrapping a task from scratch: a short dialogue whose aim is one solid prompt before you settle into normal chat. You can attach **PDF, DOCX, or plain text** files; text is extracted on the server and folded into context for both the assistant and the coach.
+**Workshop mode** is for bootstrapping: a short dialogue aimed at one strong prompt before you lean on regular chat. **PDF, DOCX, and plain text** uploads are parsed **on the server**; both models get the extracted text in context.
 
-The UI streams tokens over **SSE**. The backend is **FastAPI** with **SQLite** (including full-text search). Outbound completions use **DeepSeek** through an OpenAI-compatible HTTP API.
+**Next.js** streams the UI with **SSE**. **FastAPI** holds **SQLite** (with full-text search) and talks to **DeepSeek** through an OpenAI-compatible API. The browser hits FastAPI **directly** via `NEXT_PUBLIC_API_URL` so long streams are not proxied through Next serverless timeouts.
 
 > [!Warning]
-> Self-hosted runs need your own **DeepSeek API key** on the server. Keep keys out of git and out of frontend env vars that ship to the browser. There is **no login** yet: the API uses a single demo user id for every caller. Read [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) before you expose this on a public URL.
+> Self-hosted runs need your own **DeepSeek API key** on the server. Keep keys out of git and out of frontend env vars that ship to the browser. There is **no signup**: each browser gets an anonymous session id (`X-Session-Id`) so data stays per-visitor, and the API rate-limits by IP. Read [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) before you expose this on a public URL.
 
 > [!Note]
 > **Hosted demo:** [averroes-llm.vercel.app](https://averroes-llm.vercel.app). That build is the same stack as this repo: **Next.js on Vercel** calling a **hosted FastAPI API** elsewhere. The API holds the DeepSeek key and database for that deployment; neither ships in git. Fork or clone the repo when you want your own backend, keys, and data.
@@ -96,6 +96,12 @@ With the API running, FastAPI serves `/docs` and `/openapi.json` like any stock 
 1. Run FastAPI somewhere that tolerates long-lived SSE connections.  
 2. Set `DEEPSEEK_API_KEY` and `FRONTEND_URL` to the real browser origin of your UI.  
 3. Deploy Next.js with `NEXT_PUBLIC_API_URL` pointing at the public API base URL.
+
+`backend/railway.json` and `frontend/vercel.json` are examples only (no secrets).
+
+## Repository metadata (GitHub)
+
+Use **Settings → General** if you want browse/search to classify the repo:
 
 * **About:** Averroes: AI prompt coach for LLM chat. Critique and rewritten prompts after each turn, workshop mode, file context. Next.js, FastAPI, DeepSeek, SSE.  
 * **Topics:** `prompt-engineering` `llm` `generative-ai` `ai-chatbot` `deepseek` `fastapi` `nextjs` `server-sent-events` `sqlite` `typescript` `python` `self-hosted` `prompt-improvement`

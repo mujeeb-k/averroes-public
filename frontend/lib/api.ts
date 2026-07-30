@@ -5,7 +5,11 @@
  * default `http://localhost:8000`). SSE streams hit that host directly so they
  * are not cut off by short Next/Vercel serverless limits. There are no API
  * rewrites in `next.config.js` for this setup.
+ *
+ * Every request includes X-Session-Id for anonymous per-browser isolation.
  */
+
+import { sessionHeaders } from "@/lib/session";
 
 const API_BASE = `${process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000"}/api`;
 
@@ -43,6 +47,8 @@ export interface CoachMessage {
   user_prompt: string | null;
   coach_response: string;
   created_at: string;
+  refined_prompt: string | null;
+  rating: number | null;
 }
 
 /** A space (folder/project for organizing conversations) */
@@ -65,6 +71,14 @@ export interface FileInfo {
   created_at: string;
 }
 
+export interface SearchResult {
+  conversation_id: string;
+  conversation_title: string;
+  space_id: string | null;
+  snippet: string;
+  created_at: string;
+}
+
 /* ========================================
    Generic Fetch Wrapper
    ======================================== */
@@ -74,14 +88,26 @@ export interface FileInfo {
  * Throws a descriptive error if the response is not OK.
  */
 async function apiFetch<T>(path: string, options?: RequestInit): Promise<T> {
+  const headers = sessionHeaders({
+    "Content-Type": "application/json",
+    ...(options?.headers || {}),
+  });
+
   const res = await fetch(`${API_BASE}${path}`, {
-    headers: { "Content-Type": "application/json", ...options?.headers },
     ...options,
+    headers,
   });
 
   if (!res.ok) {
     const body = await res.json().catch(() => ({ detail: res.statusText }));
-    throw new Error(body.detail || `API error: ${res.status}`);
+    const detail = body.detail;
+    const message =
+      typeof detail === "string"
+        ? detail
+        : Array.isArray(detail)
+          ? detail.map((d: { msg?: string }) => d.msg).filter(Boolean).join(", ")
+          : `API error: ${res.status}`;
+    throw new Error(message || `API error: ${res.status}`);
   }
 
   return res.json();
@@ -115,10 +141,10 @@ export async function getConversation(id: string): Promise<Conversation> {
   return apiFetch(`/conversations/${id}`);
 }
 
-/** Update a conversation (rename, move to space) */
+/** Update a conversation (rename, move to space, mode) */
 export async function updateConversation(
   id: string,
-  updates: { title?: string; space_id?: string | null },
+  updates: { title?: string; space_id?: string | null; mode?: "regular" | "zero_to_one" },
 ): Promise<Conversation> {
   return apiFetch(`/conversations/${id}`, {
     method: "PATCH",
@@ -135,7 +161,7 @@ export async function deleteConversation(id: string): Promise<void> {
 export async function searchConversations(
   query: string,
   limit = 20,
-): Promise<{ conversation_id: string; conversation_title: string; snippet: string }[]> {
+): Promise<SearchResult[]> {
   return apiFetch("/conversations/search", {
     method: "POST",
     body: JSON.stringify({ query, limit }),
@@ -178,98 +204,89 @@ export interface SSEEvent {
   refined_prompt?: string | null;
   message?: string;
   title?: string;
+  /** True when the server saved a truncated stream after a timeout/error */
+  partial?: boolean;
+}
+
+async function startSSE(path: string, body: unknown): Promise<ReadableStream<Uint8Array>> {
+  const res = await fetch(`${API_BASE}${path}`, {
+    method: "POST",
+    headers: sessionHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify(body),
+  });
+
+  if (!res.ok || !res.body) {
+    const errBody = await res.json().catch(() => ({ detail: res.statusText }));
+    const detail = typeof errBody.detail === "string" ? errBody.detail : `Failed to start stream (${res.status})`;
+    throw new Error(detail);
+  }
+
+  return res.body;
 }
 
 /**
  * Stream a chat response via SSE (Server-Sent Events).
- *
- * Usage:
- *   for await (const event of streamChat(convoId, message)) {
- *     if (event.type === "chunk") appendToUI(event.content);
- *     if (event.type === "done") markComplete();
- *   }
  */
 export async function* streamChat(
   conversationId: string,
   message: string,
 ): AsyncGenerator<SSEEvent> {
-  const res = await fetch(`${API_BASE}/chat/stream`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ conversation_id: conversationId, message }),
+  const body = await startSSE("/chat/stream", {
+    conversation_id: conversationId,
+    message,
   });
-
-  if (!res.ok || !res.body) {
-    throw new Error("Failed to start chat stream");
-  }
-
-  /* Parse SSE stream from the response body */
-  yield* parseSSEStream(res.body);
+  yield* parseSSEStream(body);
 }
 
 /**
  * Stream a coaching response from The Commentator via SSE.
- * Used in Regular Mode for real-time coaching.
  */
 export async function* streamCoach(
   conversationId: string,
   message: string,
   coachType: "auto" | "manual" = "manual",
 ): AsyncGenerator<SSEEvent> {
-  const res = await fetch(`${API_BASE}/coach/respond`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      conversation_id: conversationId,
-      message,
-      coach_type: coachType,
-    }),
+  const body = await startSSE("/coach/respond", {
+    conversation_id: conversationId,
+    message,
+    coach_type: coachType,
   });
-
-  if (!res.ok || !res.body) {
-    throw new Error("Failed to start coach stream");
-  }
-
-  yield* parseSSEStream(res.body);
+  yield* parseSSEStream(body);
 }
 
 /**
  * Stream a workshop (0-to-1) response from The Commentator via SSE.
- * Returns events including a `workshop_ready` flag when the prompt is refined.
  */
 export async function* streamWorkshop(
   conversationId: string,
   message: string,
 ): AsyncGenerator<SSEEvent> {
-  const res = await fetch(`${API_BASE}/coach/workshop`, {
+  const body = await startSSE("/coach/workshop", {
+    conversation_id: conversationId,
+    message,
+    coach_type: "workshop",
+  });
+  yield* parseSSEStream(body);
+}
+
+/** Mark workshop done and flip conversation mode to regular. */
+export async function sendWorkshopPrompt(
+  conversationId: string,
+  refinedPrompt: string,
+): Promise<{ status: string; refined_prompt: string }> {
+  return apiFetch("/coach/workshop/send", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       conversation_id: conversationId,
-      message,
-      coach_type: "workshop",
+      refined_prompt: refinedPrompt,
     }),
   });
-
-  if (!res.ok || !res.body) {
-    throw new Error("Failed to start workshop stream");
-  }
-
-  yield* parseSSEStream(res.body);
 }
 
 /* ========================================
    SSE Stream Parser
    ======================================== */
 
-/**
- * Parse a ReadableStream of SSE data into typed events.
- *
- * The backend sends events in the format:
- *   data: {"type": "chunk", "content": "Hello"}\n\n
- *
- * This generator yields parsed SSEEvent objects.
- */
 async function* parseSSEStream(
   body: ReadableStream<Uint8Array>,
 ): AsyncGenerator<SSEEvent> {
@@ -282,22 +299,18 @@ async function* parseSSEStream(
       const { done, value } = await reader.read();
       if (done) break;
 
-      /* Append decoded chunk to buffer */
       buffer += decoder.decode(value, { stream: true });
 
-      /* Split on double newline (SSE event boundary) */
       const events = buffer.split("\n\n");
-      /* Keep the last incomplete chunk in the buffer */
       buffer = events.pop() || "";
 
       for (const event of events) {
-        /* Extract the data payload from "data: {...}" */
         const dataLine = event
           .split("\n")
           .find((line) => line.startsWith("data: "));
 
         if (dataLine) {
-          const json = dataLine.slice(6); /* Remove "data: " prefix */
+          const json = dataLine.slice(6);
           try {
             yield JSON.parse(json) as SSEEvent;
           } catch {
@@ -315,7 +328,6 @@ async function* parseSSEStream(
    Spaces API
    ======================================== */
 
-/** Create a new space */
 export async function createSpace(name: string): Promise<Space> {
   return apiFetch("/spaces", {
     method: "POST",
@@ -323,12 +335,10 @@ export async function createSpace(name: string): Promise<Space> {
   });
 }
 
-/** List all spaces for the current user */
 export async function listSpaces(): Promise<Space[]> {
   return apiFetch("/spaces");
 }
 
-/** Rename a space */
 export async function updateSpace(
   id: string,
   name: string,
@@ -339,7 +349,6 @@ export async function updateSpace(
   });
 }
 
-/** Delete a space (conversations are unlinked, not deleted) */
 export async function deleteSpace(id: string): Promise<void> {
   await apiFetch(`/spaces/${id}`, { method: "DELETE" });
 }
@@ -348,14 +357,12 @@ export async function deleteSpace(id: string): Promise<void> {
    Coach Messages API
    ======================================== */
 
-/** Get all coaching messages for a conversation */
 export async function getCoachMessages(
   conversationId: string,
 ): Promise<CoachMessage[]> {
   return apiFetch(`/coach/${conversationId}/messages`);
 }
 
-/** Rate a coaching message (thumbs up/down) */
 export async function rateCoaching(
   coachMessageId: string,
   rating: 1 | -1,
@@ -375,7 +382,6 @@ export async function rateCoaching(
    Health Check
    ======================================== */
 
-/** Check if the backend is running */
 export async function healthCheck(): Promise<{ status: string }> {
   return apiFetch("/health");
 }
@@ -384,18 +390,28 @@ export async function healthCheck(): Promise<{ status: string }> {
    Files API
    ======================================== */
 
-/** Upload a file (PDF, DOCX, TXT) and attach it to a conversation */
 export async function uploadFile(conversationId: string, file: File): Promise<FileInfo> {
   const formData = new FormData();
   formData.append("file", file);
   const res = await fetch(
     `${API_BASE}/files/upload?conversation_id=${conversationId}`,
-    { method: "POST", body: formData },
-    // Note: do NOT set Content-Type; browser sets multipart boundary automatically
+    {
+      method: "POST",
+      headers: sessionHeaders(),
+      body: formData,
+    },
   );
   if (!res.ok) {
     const body = await res.json().catch(() => ({ detail: res.statusText }));
     throw new Error(body.detail || `Upload error: ${res.status}`);
   }
   return res.json();
+}
+
+export async function listFiles(conversationId: string): Promise<FileInfo[]> {
+  return apiFetch(`/files/${conversationId}`);
+}
+
+export async function deleteFile(fileId: string): Promise<void> {
+  await apiFetch(`/files/${fileId}`, { method: "DELETE" });
 }

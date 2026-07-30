@@ -12,15 +12,15 @@ FastAPI owns SQLite (`DB_PATH`), prompts, and `DEEPSEEK_API_KEY`. CORS allows `F
 
 ## Auth and isolation
 
-There is no login. Routers use a hard-coded `DEMO_USER_ID` (`backend/app/routers/chat.py`, `coach.py`, etc.). Anyone who can hit your deployed API sees and mutates the same logical user unless you add authentication.
+There is no signup. Each browser gets an anonymous UUID in `localStorage` (`averroes_session_id`) and sends it as `X-Session-Id` on every API call. That UUID is the `user_id` for ownership checks (`backend/app/middleware/auth.py`). Visitors do not share one global data bucket.
 
-**Rate limiting:** `rate_limiter.check(DEMO_USER_ID)` keys off that constant, not the client IP, so every visitor shares one bucket today. Tightening this belongs with real auth (`get_rate_limit_key` in `middleware/rate_limit.py` is unused by those routes).
+**Rate limiting:** LLM and mutating routes call `enforce_rate_limit`, which keys off client IP (`X-Forwarded-For` / `X-Real-Ip` / peer). Shared demo abuse is contained per IP, not per hard-coded user string.
 
 ## Flows (behavioral, not line-by-line)
 
 **Freestyle:** User posts to chat SSE. Assistant tokens stream. On `done`, `chat-panel.tsx` calls `runResponseAnalysis`, which opens coach SSE with `coach_type` `auto` after every completed assistant reply (not a separate heuristic gate). The main model never sees coach output.
 
-**Workshop:** Early turns post to `/api/coach/workshop` instead of main chat. History rows use `coach_type=workshop`. When the server decides the workshop is done (`workshop_ready` on the `done` event, see below), the client moves on; sending the refined prompt to main chat goes through `/api/coach/workshop/send`, which flips the conversation mode back to `regular`.
+**Workshop:** Early turns post to `/api/coach/workshop` instead of main chat. History rows use `coach_type=workshop`. When the server decides the workshop is done (`workshop_ready` on the `done` event), the client shows a center-stage editable prompt with **Send to Averroes**. Sending calls `/api/coach/workshop/send` (flips DB mode to `regular`), switches the UI to Freestyle, then streams `/api/chat/stream`.
 
 **Files:** Upload router plus `file_parser.py`; repositories attach extracted text into prompts for chat and coach paths.
 
@@ -42,17 +42,17 @@ Bodies are standard SSE lines: `data: {"type":"...", ...}\n\n`. JSON always incl
 | `type` | Payload | When |
 |--------|---------|------|
 | `chunk` | `content`: coach token string | Until completion |
-| `done` | `coach_message_id`, `refined_prompt` (string or null after delimiter extraction) | Once |
+| `done` | `coach_message_id`, `refined_prompt` (string or null) | Once. `refined_prompt` is set only when the model includes `[OFFER_REFINED_PROMPT]` **and** a delimiter block — so Freestyle stays observation-first and only pops "Use in chat" when the ask is severely underspecified |
 | `error` | `message` | On failure |
 
-Auto vs manual only changes the trigger text sent as the user message to the model; the SSE shape is the same.
+Auto vs manual only changes the trigger text sent as the user message to the model; the SSE shape is the same. Averroes (main chat) is instructed to execute (draft/plan) rather than interview; coaching stays in the side panel.
 
 ### `POST /api/coach/workshop`
 
 | `type` | Payload | When |
 |--------|---------|------|
 | `chunk` | `content`: workshop token string | Until completion |
-| `done` | `coach_message_id`, `workshop_ready` (bool), `refined_prompt` (string or null) | Once. `workshop_ready` is true if `"[WORKSHOP_READY]"` appears in the raw model output **or** `_extract_refined_prompt` found something (`backend/app/routers/coach.py`) |
+| `done` | `coach_message_id`, `workshop_ready` (bool), `refined_prompt` (string or null) | Once. `workshop_ready` is true only on exchange 2+ when `"[WORKSHOP_READY]"` is present **and** `_extract_refined_prompt` found a prompt (`backend/app/routers/coach.py`) |
 | `title` | `title` | Optional; first workshop exchange only (when there was no prior workshop row) |
 | `error` | `message` | On failure |
 

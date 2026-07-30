@@ -38,11 +38,21 @@ class ConversationRepository:
 
     async def list_for_user(self, user_id: str, space_id: str | None = None) -> list[dict]:
         db = await get_db()
+        # Prefer main-chat preview; fall back to latest workshop/coach text so
+        # 0→1 sessions don't show as "Empty" before Averroes is engaged.
+        preview_sql = """
+            COALESCE(
+                (SELECT content FROM messages
+                 WHERE conversation_id = c.id ORDER BY created_at DESC LIMIT 1),
+                (SELECT COALESCE(user_prompt, coach_response) FROM coach_messages
+                 WHERE conversation_id = c.id ORDER BY created_at DESC LIMIT 1)
+            ) as last_message_preview
+        """
         try:
             if space_id:
                 rows = await db.execute_fetchall(
-                    """SELECT c.*, COUNT(m.id) as message_count,
-                       (SELECT content FROM messages WHERE conversation_id = c.id ORDER BY created_at DESC LIMIT 1) as last_message_preview
+                    f"""SELECT c.*, COUNT(m.id) as message_count,
+                       {preview_sql}
                        FROM conversations c
                        LEFT JOIN messages m ON m.conversation_id = c.id
                        WHERE c.user_id = ? AND c.space_id = ?
@@ -51,8 +61,8 @@ class ConversationRepository:
                 )
             else:
                 rows = await db.execute_fetchall(
-                    """SELECT c.*, COUNT(m.id) as message_count,
-                       (SELECT content FROM messages WHERE conversation_id = c.id ORDER BY created_at DESC LIMIT 1) as last_message_preview
+                    f"""SELECT c.*, COUNT(m.id) as message_count,
+                       {preview_sql}
                        FROM conversations c
                        LEFT JOIN messages m ON m.conversation_id = c.id
                        WHERE c.user_id = ?
@@ -92,14 +102,26 @@ class ConversationRepository:
     async def search(self, user_id: str, query: str, limit: int = 20) -> list[dict]:
         db = await get_db()
         try:
+            pattern = f"%{query}%"
             rows = await db.execute_fetchall(
-                """SELECT DISTINCT c.id as conversation_id, c.title as conversation_title,
-                   c.space_id, m.content as snippet, m.created_at
-                   FROM messages m
-                   JOIN conversations c ON c.id = m.conversation_id
-                   WHERE c.user_id = ? AND m.content LIKE ?
-                   ORDER BY m.created_at DESC LIMIT ?""",
-                (user_id, f"%{query}%", limit),
+                """SELECT conversation_id, conversation_title, space_id, snippet, created_at FROM (
+                     SELECT c.id as conversation_id, c.title as conversation_title,
+                            c.space_id, m.content as snippet, m.created_at as created_at
+                     FROM messages m
+                     JOIN conversations c ON c.id = m.conversation_id
+                     WHERE c.user_id = ? AND m.content LIKE ?
+                     UNION ALL
+                     SELECT c.id as conversation_id, c.title as conversation_title,
+                            c.space_id,
+                            COALESCE(cm.user_prompt, cm.coach_response) as snippet,
+                            cm.created_at as created_at
+                     FROM coach_messages cm
+                     JOIN conversations c ON c.id = cm.conversation_id
+                     WHERE c.user_id = ?
+                       AND (cm.user_prompt LIKE ? OR cm.coach_response LIKE ? OR c.title LIKE ?)
+                   )
+                   ORDER BY created_at DESC LIMIT ?""",
+                (user_id, pattern, user_id, pattern, pattern, pattern, limit),
             )
             return [dict(r) for r in rows]
         finally:
@@ -142,6 +164,17 @@ class MessageRepository:
 
 class CoachMessageRepository:
 
+    async def get(self, coach_message_id: str) -> dict | None:
+        """Fetch a single coach message by ID (used to resolve conversation_id for ratings)."""
+        db = await get_db()
+        try:
+            rows = await db.execute_fetchall(
+                "SELECT * FROM coach_messages WHERE id = ?", (coach_message_id,)
+            )
+            return dict(rows[0]) if rows else None
+        finally:
+            await db.close()
+
     async def create(
         self,
         conversation_id: str,
@@ -158,6 +191,10 @@ class CoachMessageRepository:
                    (id, conversation_id, message_id, coach_type, user_prompt, coach_response)
                    VALUES (?, ?, ?, ?, ?, ?)""",
                 (cid, conversation_id, message_id, coach_type, user_prompt, coach_response),
+            )
+            await db.execute(
+                "UPDATE conversations SET updated_at = datetime('now') WHERE id = ?",
+                (conversation_id,),
             )
             await db.commit()
             rows = await db.execute_fetchall(
@@ -180,6 +217,18 @@ class CoachMessageRepository:
 
 
 class RatingRepository:
+
+    async def list_for_conversation(self, conversation_id: str) -> list[dict]:
+        """Fetch all ratings for a conversation — used to build the session learning loop."""
+        db = await get_db()
+        try:
+            rows = await db.execute_fetchall(
+                "SELECT * FROM ratings WHERE conversation_id = ? ORDER BY created_at ASC",
+                (conversation_id,),
+            )
+            return [dict(r) for r in rows]
+        finally:
+            await db.close()
 
     async def create(
         self, conversation_id: str, coach_message_id: str, rating: int, feedback: str | None = None

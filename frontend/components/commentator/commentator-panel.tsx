@@ -5,8 +5,7 @@
  * White text throughout. Matches the reference design closely.
  *
  * States:
- * - Dormant: "Observing Mode" badge, sparkle icon, idle message
- * - Nudging: Nudge cards scroll in
+ * - Dormant: "Observing Mode" badge, idle message
  * - Active: Full conversation with The Commentator (LLM calls)
  *
  * In 0→1 mode, the panel IS the primary interaction surface — feels like
@@ -18,12 +17,10 @@ import { useState, useRef, useEffect, useCallback } from "react";
 import { useTheme, type CommentatorState } from "@/lib/theme-context";
 import { useCommentator } from "@/lib/commentator-context";
 import type { CommentatorMessage } from "@/lib/commentator-context";
-import type { Nudge } from "@/lib/nudge-engine";
 
 export function CommentatorPanel() {
   const { mode, commentatorState, setCommentatorState, isPanelOpen, setPanelOpen } = useTheme();
   const {
-    nudges,
     activeMessages,
     isCommentatorStreaming,
     isPendingCommentary,
@@ -32,24 +29,31 @@ export function CommentatorPanel() {
     setRefinedPrompt,
     workshopComplete,
     workshopPrompt,
+    rateMessage,
   } = useCommentator();
   const [inputValue, setInputValue] = useState("");
   /* Tracks whether user clicked "Talk to Commentator" — shows the input field */
   const [isEngaged, setIsEngaged] = useState(false);
+  const [isMobile, setIsMobile] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
-  /** Combine nudges and active messages into a unified feed */
-  const feed: CommentatorMessage[] = [
-    ...nudges.map((n) => ({
-      id: n.id,
-      type: "nudge" as const,
-      content: n.text,
-      timestamp: new Date(),
-      nudge: n,
-    })),
-    ...activeMessages,
-  ];
+  const feed: CommentatorMessage[] = [...activeMessages];
+
+  useEffect(() => {
+    const mq = window.matchMedia("(max-width: 767px)");
+    const update = () => setIsMobile(mq.matches);
+    update();
+    mq.addEventListener("change", update);
+    return () => mq.removeEventListener("change", update);
+  }, []);
+
+  /* Auto-open the panel when a 0→1 workshop is actively running */
+  useEffect(() => {
+    if (mode === "zero_to_one" && !workshopComplete && activeMessages.length > 0) {
+      setPanelOpen(true);
+    }
+  }, [mode, workshopComplete, activeMessages.length, setPanelOpen]);
 
   /** Auto-scroll when new messages appear */
   useEffect(() => {
@@ -60,17 +64,10 @@ export function CommentatorPanel() {
 
   /** Reset engaged state when conversation clears (e.g. new conversation) */
   useEffect(() => {
-    if (activeMessages.length === 0 && nudges.length === 0) {
+    if (activeMessages.length === 0) {
       setIsEngaged(false);
     }
-  }, [activeMessages.length, nudges.length]);
-
-  /** Handle clicking a nudge — activates the commentator with nudge as context */
-  const handleNudgeClick = useCallback((clickedNudge: Nudge) => {
-    setCommentatorState("active");
-    setInputValue(clickedNudge.text);
-    setTimeout(() => inputRef.current?.focus(), 100);
-  }, [setCommentatorState]);
+  }, [activeMessages.length]);
 
   /** Handle "Use this prompt" — sends text to main chat input */
   const handleUsePrompt = useCallback((text: string) => {
@@ -104,7 +101,8 @@ export function CommentatorPanel() {
   /* In 0→1 mode, only expand/overlay DURING the workshop (not before, not after).
      Once workshop completes, panel shrinks back so main chat is fully visible. */
   const isWorkshopActive = mode === "zero_to_one" && commentatorState === "active" && !workshopComplete;
-  const panelWidth = isWorkshopActive ? 380 : 320;
+  const shouldOverlay = isWorkshopActive || isMobile;
+  const panelWidth = isMobile ? "100%" : isWorkshopActive ? 380 : 320;
   /* Use liquid gradient class based on current mode */
   const liquidClass = mode === "freestyle" ? "liquid-blue" : "liquid-red";
 
@@ -116,22 +114,24 @@ export function CommentatorPanel() {
 
   return (
     <div
-      className={`hidden md:flex ${liquidClass}`}
+      className={`flex ${liquidClass}`}
       style={{
         width: panelWidth,
-        minWidth: panelWidth,
+        minWidth: isMobile ? "100%" : panelWidth,
+        maxWidth: isMobile ? "100%" : undefined,
         flexShrink: 0,
         height: "100%",
         flexDirection: "column",
         borderLeft: "none",
         transition: "all 0.4s cubic-bezier(0.16, 1, 0.3, 1)",
-        /* In 0→1 mode, panel overlays only once workshop is active */
-        ...(isWorkshopActive ? {
+        /* Desktop: overlay while workshop active. Mobile: fullscreen overlay. */
+        ...(shouldOverlay ? {
           position: "absolute" as const,
           right: 0,
           top: 0,
           bottom: 0,
-          zIndex: 20,
+          left: isMobile ? 0 : undefined,
+          zIndex: 30,
           boxShadow: "-8px 0 32px rgba(0,0,0,0.2)",
         } : {}),
       }}
@@ -154,7 +154,7 @@ export function CommentatorPanel() {
           }}>
             The Commentator
           </span>
-          <ObservingBadge state={commentatorState} isWorkshop={mode === "zero_to_one"} />
+          <ObservingBadge state={commentatorState} isWorkshop={isWorkshopActive} />
         </div>
 
         {/* Right: Close button */}
@@ -190,7 +190,7 @@ export function CommentatorPanel() {
       >
         {/* Dormant state — idle message. Hidden while pending (shimmer covers it). */}
         {feed.length === 0 && commentatorState === "dormant" && !isPendingCommentary && (
-          <DormantState isWorkshop={mode === "zero_to_one"} />
+          <DormantState isWorkshop={mode === "zero_to_one" && !workshopComplete} />
         )}
 
         {/* Thinking shimmer — shown from the moment the user sends a message until
@@ -206,26 +206,34 @@ export function CommentatorPanel() {
         )}
 
         {/* Render each feed item (skip empty streaming commentator messages — shimmer handles those) */}
-        {feed.map((msg) => {
-          if (msg.type === "commentator" && msg.isStreaming && msg.content === "") return null;
-          /* Pass workshopPrompt as fallback for the last commentator message —
-             covers the edge case where message.refinedPrompt wasn't set but
-             workshopComplete is true (e.g. older messages reloaded from DB) */
-          const workshopFallback =
-            workshopComplete && workshopPrompt && msg.type === "commentator" && !msg.refinedPrompt
-              ? workshopPrompt
-              : undefined;
-          return (
-            <FeedItem
-              key={msg.id}
-              message={msg}
-              onNudgeClick={handleNudgeClick}
-              onUsePrompt={handleUsePrompt}
-              isStreaming={msg.isStreaming}
-              workshopPromptOverride={workshopFallback}
-            />
+        {(() => {
+          /* Find the index of the last commentator message so the workshopFallback
+             only applies there — not to every prior message once workshopComplete fires. */
+          const lastCommentatorIdx = feed.reduce<number>(
+            (last, m, i) => (m.type === "commentator" ? i : last),
+            -1,
           );
-        })}
+          return feed.map((msg, idx) => {
+            if (msg.type === "commentator" && msg.isStreaming && msg.content === "") return null;
+            /* Pass workshopPrompt as fallback only for the last commentator message —
+               covers the edge case where refinedPrompt wasn't set (e.g. older messages
+               reloaded from DB) without polluting every prior message with the card. */
+            const workshopFallback =
+              workshopComplete && workshopPrompt && msg.type === "commentator" && !msg.refinedPrompt && idx === lastCommentatorIdx
+                ? workshopPrompt
+                : undefined;
+            return (
+              <FeedItem
+                key={msg.id}
+                message={msg}
+                onUsePrompt={handleUsePrompt}
+                onRate={rateMessage}
+                isStreaming={msg.isStreaming}
+                workshopPromptOverride={workshopFallback}
+              />
+            );
+          });
+        })()}
       </div>
 
       {/* ===== INPUT AREA =====
@@ -338,7 +346,7 @@ export function CommentatorPanel() {
 function ObservingBadge({ state, isWorkshop }: { state: CommentatorState; isWorkshop: boolean }) {
   const label = isWorkshop
     ? "Workshop Mode"
-    : { dormant: "Observing Mode", nudging: "Observing", active: "Active" }[state];
+    : { dormant: "Observing Mode", active: "Active" }[state];
 
   return (
     <div style={{
@@ -370,7 +378,7 @@ function DormantState({ isWorkshop }: { isWorkshop: boolean }) {
       }}>
         {isWorkshop
           ? "Tell me what you're thinking — we'll shape it into something sharp."
-          : "I'll comment on your conversation as it unfolds."}
+          : "I'll comment from the side. If your ask is too thin to land, I'll offer a sharper prompt."}
       </span>
     </div>
   );
@@ -417,63 +425,20 @@ function PanelThinkingState() {
   );
 }
 
-/** Individual feed item — renders nudges, user messages, commentator responses */
+/** Individual feed item — renders user messages, commentator responses, system messages */
 function FeedItem({
   message,
-  onNudgeClick,
   onUsePrompt,
+  onRate,
   isStreaming,
   workshopPromptOverride,
 }: {
   message: CommentatorMessage;
-  onNudgeClick: (nudge: Nudge) => void;
   onUsePrompt: (text: string) => void;
+  onRate: (messageId: string, rating: 1 | -1) => void;
   isStreaming?: boolean;
   workshopPromptOverride?: string | null;
 }) {
-  /* Nudge cards — white on transparent, actionable */
-  if (message.type === "nudge" && message.nudge) {
-    return (
-      <button
-        onClick={() => onNudgeClick(message.nudge!)}
-        className="animate-fade-in"
-        style={{
-          display: "block", width: "100%", textAlign: "left",
-          padding: "10px 12px", borderRadius: 12,
-          background: "rgba(255, 255, 255, 0.1)",
-          border: "1px solid rgba(255, 255, 255, 0.15)",
-          cursor: "pointer", transition: "all 0.15s",
-          fontSize: 12, lineHeight: 1.5, color: "#ffffff",
-        }}
-      >
-        {/* Category label */}
-        <div style={{
-          display: "flex", alignItems: "center", gap: 6, marginBottom: 4,
-        }}>
-          <div style={{
-            width: 4, height: 4, borderRadius: 2,
-            background: message.nudge.severity === "strong"
-              ? "#ffffff"
-              : message.nudge.severity === "medium"
-              ? "rgba(255, 255, 255, 0.7)"
-              : "rgba(255, 255, 255, 0.4)",
-          }} />
-          <span style={{
-            fontSize: 10, fontWeight: 600,
-            color: "rgba(255, 255, 255, 0.55)",
-            textTransform: "uppercase", letterSpacing: "0.05em",
-          }}>
-            {message.nudge.category === "anti_pattern" ? "Tip"
-              : message.nudge.category === "post_response" ? "Observation"
-              : message.nudge.category === "missing_dimension" ? "Missing"
-              : "Insight"}
-          </span>
-        </div>
-        {message.content}
-      </button>
-    );
-  }
-
   /* User message in commentator chat — right-aligned like a text conversation */
   if (message.type === "user") {
     return (
@@ -496,26 +461,24 @@ function FeedItem({
        The refined prompt is rendered as a separate artifact card below. */
     const cleanContent = message.content
       .replace(/\[WORKSHOP_READY\]/g, "")
+      .replace(/\[OFFER_REFINED_PROMPT\]/g, "")
       /* Complete block: ---PROMPT--- ... ---END--- (case-insensitive, spaces allowed) */
       .replace(/---\s*PROMPT\s*---[\s\S]*?---\s*END\s*---/gi, "")
       /* Partial block mid-stream: from ---PROMPT--- to end of string */
       .replace(/---\s*PROMPT\s*---[\s\S]*/gi, "")
       /* Orphan closing delimiter (model outputs ---END--- without the opening) */
       .replace(/---\s*END\s*---/gi, "")
-      /* "REFINED PROMPT:" label and everything after it */
+      /* Section labels the model is instructed to emit */
+      .replace(/^\s*\*{0,2}OBSERVATION\*{0,2}\s*:?\s*/i, "")
       .replace(/\*{0,2}REFINED PROMPT\*{0,2}[:\s][\s\S]*/i, "")
       .trim();
 
-    /* Refined prompt: server-extracted (ideal) → workshop fallback → last-resort
-       client-side extraction (catches cases where server regex missed). */
-    const refinedPrompt = message.refinedPrompt
-      || workshopPromptOverride
-      || (!message.isStreaming
-        ? (() => {
-            const m = message.content.match(/---\s*PROMPT\s*---\s*([\s\S]*?)\s*---\s*END\s*---/i);
-            return m ? m[1].trim() : null;
-          })()
-        : null);
+    /* Freestyle: trust server gate ([OFFER_REFINED_PROMPT]). Workshop: allow override.
+       Do not client-extract freestyle prompts — that resurfaced invented cards. */
+    const refinedPrompt = message.refinedPrompt || workshopPromptOverride || null;
+    const showPromptCard = isStreaming
+      ? /\[OFFER_REFINED_PROMPT\]/i.test(message.content)
+      : Boolean(refinedPrompt);
 
     return (
       <div className="animate-fade-in" style={{
@@ -527,20 +490,62 @@ function FeedItem({
           <div
             className={isStreaming ? "streaming-cursor" : ""}
             style={{
-              padding: "8px 12px", borderRadius: "14px 14px 14px 4px",
+              padding: "10px 12px", borderRadius: "14px 14px 14px 4px",
               background: "rgba(0, 0, 0, 0.15)",
               border: "1px solid rgba(255, 255, 255, 0.08)",
-              fontSize: 13, lineHeight: 1.5, color: "#ffffff",
+              fontSize: 13, lineHeight: 1.55, color: "#ffffff",
               whiteSpace: "pre-wrap",
+              textWrap: "pretty",
             }}
           >
             {cleanContent
-              .replace(/\*\*(.+?)\*\*/g, "$1")   /* bold */
-              .replace(/\*(.+?)\*/g, "$1")        /* italic */
-              .replace(/^#{1,6}\s+/gm, "")        /* headings */
-              .replace(/^>\s+/gm, "")             /* blockquotes */
-              .replace(/`(.+?)`/g, "$1")          /* inline code */
+              .replace(/\*\*(.+?)\*\*/g, "$1")
+              .replace(/\*(.+?)\*/g, "$1")
+              .replace(/^#{1,6}\s+/gm, "")
+              .replace(/^>\s+/gm, "")
+              .replace(/`(.+?)`/g, "$1")
               .trim()}
+          </div>
+        )}
+
+        {/* ── Rating thumbs — only shown after streaming completes and a DB ID exists ── */}
+        {!isStreaming && message.coachMessageId && (
+          <div style={{ display: "flex", gap: 4, paddingLeft: 2 }}>
+            {([1, -1] as const).map((value) => {
+              const isActive = message.rating === value;
+              const isThumbUp = value === 1;
+              return (
+                <button
+                  key={value}
+                  onClick={() => onRate(message.id, value)}
+                  title={isThumbUp ? "Helpful" : "Not helpful"}
+                  style={{
+                    display: "flex", alignItems: "center", justifyContent: "center",
+                    width: 24, height: 24, borderRadius: 6,
+                    border: "1px solid rgba(255, 255, 255, 0.15)",
+                    background: isActive ? "rgba(255, 255, 255, 0.2)" : "transparent",
+                    color: isActive ? "#ffffff" : "rgba(255, 255, 255, 0.35)",
+                    cursor: "pointer",
+                    transition: "all 0.15s",
+                    flexShrink: 0,
+                  }}
+                >
+                  {isThumbUp ? (
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill={isActive ? "currentColor" : "none"}
+                      stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                      <path d="M14 9V5a3 3 0 0 0-3-3l-4 9v11h11.28a2 2 0 0 0 2-1.7l1.38-9a2 2 0 0 0-2-2.3H14z" />
+                      <path d="M7 22H4a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2h3" />
+                    </svg>
+                  ) : (
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill={isActive ? "currentColor" : "none"}
+                      stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                      <path d="M10 15v4a3 3 0 0 0 3 3l4-9V2H5.72a2 2 0 0 0-2 1.7l-1.38 9a2 2 0 0 0 2 2.3H10z" />
+                      <path d="M17 2h2.67A2.31 2.31 0 0 1 22 4v7a2.31 2.31 0 0 1-2.33 2H17" />
+                    </svg>
+                  )}
+                </button>
+              );
+            })}
           </div>
         )}
 
@@ -548,19 +553,18 @@ function FeedItem({
             Card shell appears mid-stream the moment ---PROMPT--- is detected,
             showing shimmer skeleton lines. When streaming ends and the server
             sends the extracted prompt, content fades in — no pop. */}
-        {(isStreaming ? /---\s*PROMPT\s*---/i.test(message.content) : !!refinedPrompt) && (
+        {showPromptCard && (
           <div className="animate-fade-in" style={{
-            borderRadius: 12,
+            borderRadius: 14,
             background: "rgba(255, 255, 255, 0.97)",
-            border: "1px solid rgba(255, 255, 255, 0.6)",
-            boxShadow: "0 4px 24px rgba(0, 0, 0, 0.25), 0 1px 4px rgba(0,0,0,0.15)",
+            border: "1px solid rgba(255, 255, 255, 0.55)",
+            boxShadow: "0 8px 28px rgba(0, 0, 0, 0.18), 0 1px 3px rgba(0,0,0,0.08)",
             overflow: "hidden",
           }}>
-            {/* Card header */}
             <div style={{
               padding: "8px 12px",
-              background: "rgba(0, 0, 0, 0.06)",
-              borderBottom: "1px solid rgba(0, 0, 0, 0.08)",
+              background: "rgba(0, 0, 0, 0.04)",
+              borderBottom: "1px solid rgba(0, 0, 0, 0.06)",
               display: "flex", alignItems: "center", gap: 6,
             }}>
               <svg width="12" height="12" viewBox="0 0 24 24" fill="none"
@@ -572,61 +576,68 @@ function FeedItem({
                 color: "rgba(0, 0, 0, 0.4)",
                 textTransform: "uppercase",
               }}>
-                Refined Prompt
+                Try this instead
               </span>
             </div>
 
-            {/* Prompt text — shimmer skeleton while streaming, real content when done */}
             <div style={{ padding: "12px 14px" }}>
-              {isStreaming ? (
+              {isStreaming || !refinedPrompt ? (
                 <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
-                  <div className="shimmer-block" style={{ height: 11, width: "95%", background: "linear-gradient(90deg, rgba(0,0,0,0.06) 25%, rgba(0,0,0,0.12) 50%, rgba(0,0,0,0.06) 75%)", backgroundSize: "200% 100%", animation: "shimmer-sweep 1.5s ease-in-out infinite" }} />
-                  <div className="shimmer-block" style={{ height: 11, width: "80%", background: "linear-gradient(90deg, rgba(0,0,0,0.06) 25%, rgba(0,0,0,0.12) 50%, rgba(0,0,0,0.06) 75%)", backgroundSize: "200% 100%", animation: "shimmer-sweep 1.5s ease-in-out infinite" }} />
-                  <div className="shimmer-block" style={{ height: 11, width: "65%", background: "linear-gradient(90deg, rgba(0,0,0,0.06) 25%, rgba(0,0,0,0.12) 50%, rgba(0,0,0,0.06) 75%)", backgroundSize: "200% 100%", animation: "shimmer-sweep 1.5s ease-in-out infinite" }} />
+                  <div className="shimmer-block" style={{ height: 11, width: "95%", borderRadius: 4, background: "linear-gradient(90deg, rgba(0,0,0,0.06) 25%, rgba(0,0,0,0.12) 50%, rgba(0,0,0,0.06) 75%)", backgroundSize: "200% 100%", animation: "shimmer-sweep 1.5s ease-in-out infinite" }} />
+                  <div className="shimmer-block" style={{ height: 11, width: "80%", borderRadius: 4, background: "linear-gradient(90deg, rgba(0,0,0,0.06) 25%, rgba(0,0,0,0.12) 50%, rgba(0,0,0,0.06) 75%)", backgroundSize: "200% 100%", animation: "shimmer-sweep 1.5s ease-in-out infinite" }} />
+                  <div className="shimmer-block" style={{ height: 11, width: "65%", borderRadius: 4, background: "linear-gradient(90deg, rgba(0,0,0,0.06) 25%, rgba(0,0,0,0.12) 50%, rgba(0,0,0,0.06) 75%)", backgroundSize: "200% 100%", animation: "shimmer-sweep 1.5s ease-in-out infinite" }} />
                 </div>
               ) : (
                 <div className="animate-fade-in" style={{
-                  fontSize: 13, lineHeight: 1.65,
+                  fontSize: 13, lineHeight: 1.6,
                   color: "#111827", whiteSpace: "pre-wrap",
+                  textWrap: "pretty",
                 }}>
-                  {(refinedPrompt ?? "")
-                    .replace(/\*\*(.+?)\*\*/g, "$1")   /* bold */
-                    .replace(/\*(.+?)\*/g, "$1")        /* italic */
-                    .replace(/^#{1,6}\s+/gm, "")        /* headings */
-                    .replace(/^>\s+/gm, "")             /* blockquotes */
-                    .replace(/`(.+?)`/g, "$1")          /* inline code */
+                  {refinedPrompt
+                    .replace(/\*\*(.+?)\*\*/g, "$1")
+                    .replace(/\*(.+?)\*/g, "$1")
+                    .replace(/^#{1,6}\s+/gm, "")
+                    .replace(/^>\s+/gm, "")
+                    .replace(/`(.+?)`/g, "$1")
                     .trim()}
                 </div>
               )}
             </div>
 
-            {/* Use in chat CTA — only shown when content is ready */}
             {!isStreaming && refinedPrompt && (
             <div style={{
-              padding: "8px 12px 10px",
+              padding: "8px 10px 10px",
               borderTop: "1px solid rgba(0, 0, 0, 0.06)",
             }}>
               <button
                 onClick={() => onUsePrompt(refinedPrompt)}
                 style={{
-                  width: "100%", padding: "7px 0",
-                  borderRadius: 8,
-                  border: "1px solid rgba(0, 0, 0, 0.12)",
+                  width: "100%", padding: "9px 0",
+                  borderRadius: 10,
+                  border: "1px solid rgba(0, 0, 0, 0.1)",
                   background: "rgba(0, 0, 0, 0.05)",
                   color: "#111827",
                   fontSize: 12, fontWeight: 600,
                   cursor: "pointer",
                   display: "flex", alignItems: "center", justifyContent: "center", gap: 5,
-                  transition: "all 0.15s",
+                  transition: "background 0.15s, transform 0.12s",
+                  minHeight: 40,
                 }}
                 onMouseEnter={(e) => {
-                  e.currentTarget.style.background = "rgba(0, 0, 0, 0.1)";
+                  e.currentTarget.style.background = "rgba(0, 0, 0, 0.09)";
                 }}
                 onMouseLeave={(e) => {
                   e.currentTarget.style.background = "rgba(0, 0, 0, 0.05)";
+                  e.currentTarget.style.transform = "scale(1)";
+                }}
+                onMouseDown={(e) => {
+                  e.currentTarget.style.transform = "scale(0.96)";
+                }}
+                onMouseUp={(e) => {
+                  e.currentTarget.style.transform = "scale(1)";
                 }}
               >
-                Edit in chat
+                Use in chat
                 <svg width="11" height="11" viewBox="0 0 24 24" fill="none"
                   stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
                   <path d="M5 12h14M12 5l7 7-7 7" />

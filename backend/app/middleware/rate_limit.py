@@ -32,9 +32,11 @@ rate_limiter = RateLimiter()
 
 
 async def get_rate_limit_key(request: Request) -> str:
-    """Extract rate limit key from request (user_id or IP)."""
-    # TODO: Use user_id from auth when available
+    """Extract rate limit key from client IP (supports reverse proxies)."""
     forwarded = request.headers.get("x-forwarded-for")
     if forwarded:
         return forwarded.split(",")[0].strip()
+    real_ip = request.headers.get("x-real-ip")
+    if real_ip:
+        return real_ip.strip()
     return request.client.host if request.client else "unknown"
